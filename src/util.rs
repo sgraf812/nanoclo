@@ -205,6 +205,9 @@ pub struct ExprCache<'t> {
     pub(crate) abstr_cache_levels: FxHashMap<(ExprPtr<'t>, u32, u32), ExprPtr<'t>>,
     /// `level -> its simplification`
     pub(crate) simplify_cache: FxHashMap<LevelPtr<'t>, LevelPtr<'t>>,
+    /// Whether two distinct levels are equal, keyed by the pair in the order
+    /// first compared.
+    pub(crate) level_eq_cache: FxHashMap<(LevelPtr<'t>, LevelPtr<'t>), bool>,
 }
 
 impl<'t> ExprCache<'t> {
@@ -216,6 +219,7 @@ impl<'t> ExprCache<'t> {
             dsubst_cache: new_fx_hash_map(),
             abstr_cache_levels: new_fx_hash_map(),
             simplify_cache: new_fx_hash_map(),
+            level_eq_cache: new_fx_hash_map(),
         }
     }
 
@@ -242,6 +246,7 @@ impl<'t> ExprCache<'t> {
         self.subst_cache.clear();
         self.dsubst_cache.clear();
         self.simplify_cache.clear();
+        self.level_eq_cache.clear();
     }
 }
 

@@ -247,7 +247,16 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// Levels are interned, so equal pointers are the same level and the
     /// antisymmetry argument is needed only for distinct ones.
     pub fn eq_antisymm(&mut self, l: LevelPtr<'t>, r: LevelPtr<'t>) -> bool {
-        l == r || (self.leq(l, r) && self.leq(r, l))
+        if l == r {
+            return true;
+        }
+        let cache = &self.expr_cache.level_eq_cache;
+        if let Some(&b) = cache.get(&(l, r)).or_else(|| cache.get(&(r, l))) {
+            return b;
+        }
+        let b = self.leq(l, r) && self.leq(r, l);
+        self.expr_cache.level_eq_cache.insert((l, r), b);
+        b
     }
 
     pub fn eq_antisymm_many(&mut self, xs: LevelsPtr<'t>, ys: LevelsPtr<'t>) -> bool {
