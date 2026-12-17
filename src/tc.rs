@@ -11,7 +11,9 @@ use std::error::Error;
 /// Conversion steps a fresh speculative comparison may spend, counting
 /// everything it nests. An aborted probe doubles the grant for the probe
 /// its unfolding launches next, so a comparison that keeps meeting the same
-/// guess reaches the budget it needs geometrically; `args-before-unfold`
+/// guess reaches the budget it needs geometrically. A probe that succeeds
+/// raises every later grant of the same conversion to its own, so the
+/// siblings of a deep success start where it ended; `args-before-unfold`
 /// sizes the base, `discarded-argument` pays it once per wrong guess.
 pub(crate) const SPEC_BUDGET: u64 = 4096;
 

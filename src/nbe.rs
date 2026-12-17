@@ -174,6 +174,9 @@ pub(crate) struct Vals<'t> {
     /// aborted probe hands its doubled grant one step down the unfold
     /// chain, and the grant returns to the base once the chain resolves.
     pub(crate) probe_escalate: u64,
+    /// The largest grant that a probe in the running top-level conversion
+    /// succeeded with; every later probe in it starts at least here.
+    pub(crate) probe_floor: u64,
     pub(crate) probe_aborted: bool,
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
@@ -235,6 +238,7 @@ impl<'t> Vals<'t> {
             probe_depth: 0,
             probe_fuel: 0,
             probe_escalate: 0,
+            probe_floor: 0,
             probe_aborted: false,
             in_conv: 0,
             fuse: false,
@@ -296,6 +300,7 @@ impl<'t> Vals<'t> {
         self.probe_depth = 0;
         self.probe_fuel = 0;
         self.probe_escalate = 0;
+        self.probe_floor = 0;
         self.probe_aborted = false;
         self.wrap_count = 0;
     }

@@ -51,6 +51,9 @@ fn head_eq(a: RigidHead<'_>, b: RigidHead<'_>) -> bool {
 
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+        if self.ctx.nb.in_conv == 0 {
+            self.ctx.nb.probe_floor = 0;
+        }
         self.ctx.nb.in_conv += 1;
         let r = self.nb_unify::<true>(depth, x, y);
         self.ctx.nb.in_conv -= 1;
@@ -387,12 +390,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut granted = 0;
         if outer {
             // An aborted probe hands its doubled grant one step down the
-            // unfold chain; an independent probe starts at the base again.
+            // unfold chain. An independent probe starts at the base, raised
+            // to the largest grant that succeeded in this conversion.
             granted = if self.ctx.nb.probe_escalate > 0 {
                 std::mem::take(&mut self.ctx.nb.probe_escalate)
             } else {
                 SPEC_BUDGET
-            };
+            }
+            .max(self.ctx.nb.probe_floor);
             self.ctx.nb.probe_fuel = granted;
             self.ctx.nb.probe_aborted = false;
         }
@@ -412,7 +417,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 self.ctx.nb.probe_escalate = (granted * 2).min(ESCALATE_CAP);
                 return false;
             }
-            if !r {
+            if r {
+                self.ctx.nb.probe_floor = self.ctx.nb.probe_floor.max(granted);
+            } else {
                 self.ctx.nb.probe_fail.insert(key);
             }
         }
