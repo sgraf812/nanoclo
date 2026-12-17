@@ -49,6 +49,9 @@ fn head_eq(a: RigidHead<'_>, b: RigidHead<'_>) -> bool {
     }
 }
 
+/// Unwinds a probe that exhausted its fuel.
+pub(crate) struct ProbeAbort;
+
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         if self.ctx.nb.in_conv == 0 {
@@ -60,16 +63,36 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         r
     }
 
-    /// `nb_conv` outside the budget of any enclosing probe. Evaluation
-    /// records what it computes, so a comparison it runs must return the
-    /// exact answer, which an exhausted probe does not.
+    /// `nb_conv` outside the budget of any enclosing probe.
     pub(crate) fn nb_conv_unbudgeted(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         let nb = &mut self.ctx.nb;
-        let saved = (std::mem::take(&mut nb.probe_depth), nb.probe_fuel, nb.probe_aborted);
+        let saved = (std::mem::take(&mut nb.probe_depth), nb.probe_fuel);
         let r = self.nb_conv(depth, x, y);
         let nb = &mut self.ctx.nb;
-        (nb.probe_depth, nb.probe_fuel, nb.probe_aborted) = saved;
+        (nb.probe_depth, nb.probe_fuel) = saved;
         r
+    }
+
+    /// Charge one step of conversion or reduction to the running probe. An
+    /// exhausted probe unwinds to its outermost frame, so every result
+    /// recorded before that point is the result of a completed step.
+    #[inline]
+    pub(crate) fn nb_tick(&mut self) {
+        self.nb_tick_n(1);
+    }
+
+    /// Charge `n` steps at once, for an operation whose work grows with the
+    /// size of its operands.
+    #[inline]
+    pub(crate) fn nb_tick_n(&mut self, n: u64) {
+        let nb = &mut self.ctx.nb;
+        if nb.probe_depth > 0 {
+            if nb.probe_fuel < n {
+                self.ctx.rp.ctrs[23] += 1;
+                std::panic::panic_any(ProbeAbort);
+            }
+            nb.probe_fuel -= n;
+        }
     }
 
     fn nb_unify<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
@@ -79,17 +102,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if x == y {
             return true;
         }
-        if self.ctx.nb.probe_depth > 0 {
-            if self.ctx.nb.probe_aborted {
-                return false;
-            }
-            if self.ctx.nb.probe_fuel == 0 {
-                self.ctx.nb.probe_aborted = true;
-                self.ctx.rp.ctrs[23] += 1;
-                return false;
-            }
-            self.ctx.nb.probe_fuel -= 1;
-        }
+        self.nb_tick();
         self.nb_unify_cached::<RIGID>(depth, x, y)
     }
 
@@ -116,9 +129,6 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             }
         }
         let r = self.nb_unify_go::<RIGID>(depth, x, y);
-        if self.ctx.nb.probe_aborted {
-            return r;
-        }
         if r {
             self.ctx.nb.conv_pos.insert(key);
         } else if RIGID && neg_eligible {
@@ -386,44 +396,53 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             self.ctx.rp.ctrs[25] += 1;
             return false;
         }
-        let outer = self.ctx.nb.probe_depth == 0;
-        let mut granted = 0;
-        if outer {
-            // An aborted probe hands its doubled grant one step down the
-            // unfold chain. An independent probe starts at the base, raised
-            // to the largest grant that succeeded in this conversion.
-            granted = if self.ctx.nb.probe_escalate > 0 {
-                std::mem::take(&mut self.ctx.nb.probe_escalate)
-            } else {
-                SPEC_BUDGET
-            }
-            .max(self.ctx.nb.probe_floor);
-            self.ctx.nb.probe_fuel = granted;
-            self.ctx.nb.probe_aborted = false;
+        if self.ctx.nb.probe_depth > 0 {
+            self.ctx.nb.probe_depth += 1;
+            let r = self.nb_unify_spine::<true>(depth, sx, sy);
+            self.ctx.nb.probe_depth -= 1;
+            return r;
         }
-        self.ctx.nb.probe_depth += 1;
-        let r = self.nb_unify_spine::<true>(depth, sx, sy);
-        self.ctx.nb.probe_depth -= 1;
-        if self.ctx.nb.probe_depth == 0 {
-            if !self.ctx.nb.conv_neg_probe.is_empty() {
-                self.ctx.nb.conv_neg_probe.clear();
+        // An aborted probe hands its doubled grant one step down the unfold
+        // chain. An independent probe starts at the base, raised to the
+        // largest grant that succeeded in this conversion.
+        let granted = if self.ctx.nb.probe_escalate > 0 {
+            std::mem::take(&mut self.ctx.nb.probe_escalate)
+        } else {
+            SPEC_BUDGET
+        }
+        .max(self.ctx.nb.probe_floor);
+        self.ctx.nb.probe_fuel = granted;
+        let in_conv = self.ctx.nb.in_conv;
+        self.ctx.nb.probe_depth = 1;
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            self.nb_unify_spine::<true>(depth, sx, sy)
+        }));
+        self.ctx.nb.probe_depth = 0;
+        self.ctx.nb.in_conv = in_conv;
+        if !self.ctx.nb.conv_neg_probe.is_empty() {
+            self.ctx.nb.conv_neg_probe.clear();
+        }
+        match res {
+            Ok(r) => {
+                if r {
+                    self.ctx.nb.probe_floor = self.ctx.nb.probe_floor.max(granted);
+                } else {
+                    self.ctx.nb.probe_fail.insert(key);
+                }
+                r
             }
             // an exhausted comparison produced no answer
-            if self.ctx.nb.probe_aborted {
-                self.ctx.nb.probe_aborted = false;
+            Err(payload) => {
+                if !payload.is::<ProbeAbort>() {
+                    std::panic::resume_unwind(payload);
+                }
                 self.ctx.rp.ctrs[24] += 1;
                 self.ctx.nb.probe_fail.insert(key);
                 const ESCALATE_CAP: u64 = 1 << 20;
                 self.ctx.nb.probe_escalate = (granted * 2).min(ESCALATE_CAP);
-                return false;
-            }
-            if r {
-                self.ctx.nb.probe_floor = self.ctx.nb.probe_floor.max(granted);
-            } else {
-                self.ctx.nb.probe_fail.insert(key);
+                false
             }
         }
-        r
     }
 
     fn nb_unify_spine<const RIGID: bool>(&mut self, depth: u32, sx: SpineId, sy: SpineId) -> bool {
@@ -702,6 +721,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 if n.is_zero() {
                     return None;
                 }
+                self.nb_tick_n(n.bits().div_ceil(64));
                 let p = self.ctx.alloc_bignum(n - 1u8)?;
                 Some(self.ctx.nb.mk_nat(p))
             }

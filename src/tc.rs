@@ -8,8 +8,9 @@ use crate::util::{
 };
 use std::error::Error;
 
-/// Conversion steps a fresh speculative comparison may spend, counting
-/// everything it nests. An aborted probe doubles the grant for the probe
+/// Steps a fresh speculative comparison may spend, counting everything it
+/// nests: conversion, beta, delta and iota steps, and literal arithmetic in
+/// proportion to the size of its operands. An aborted probe doubles the grant for the probe
 /// its unfolding launches next, so a comparison that keeps meeting the same
 /// guess reaches the budget it needs geometrically. A probe that succeeds
 /// raises every later grant of the same conversion to its own, so the
@@ -480,10 +481,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     // the cheaper route. Running it under a fuel bound turns "wait for the
     // answer" into "give it a fixed budget, then take the other route".
     //
-    // A comparison abandoned this way has produced no answer, so nothing it
-    // computed may be recorded as one. Reduction is left unbounded, since a
-    // truncated weak head normal form would be recorded by the memos that
-    // reduction shares with inference.
+    // A comparison abandoned this way has produced no answer. It unwinds to
+    // the comparison that started it, so every result recorded before the
+    // abandonment is the result of a step that completed.
 
 
 

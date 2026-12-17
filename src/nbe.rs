@@ -177,7 +177,6 @@ pub(crate) struct Vals<'t> {
     /// The largest grant that a probe in the running top-level conversion
     /// succeeded with; every later probe in it starts at least here.
     pub(crate) probe_floor: u64,
-    pub(crate) probe_aborted: bool,
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
@@ -239,7 +238,6 @@ impl<'t> Vals<'t> {
             probe_fuel: 0,
             probe_escalate: 0,
             probe_floor: 0,
-            probe_aborted: false,
             in_conv: 0,
             fuse: false,
             wrap_count: 0,
@@ -301,7 +299,6 @@ impl<'t> Vals<'t> {
         self.probe_fuel = 0;
         self.probe_escalate = 0;
         self.probe_floor = 0;
-        self.probe_aborted = false;
         self.wrap_count = 0;
     }
 

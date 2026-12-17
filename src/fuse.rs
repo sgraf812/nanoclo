@@ -62,7 +62,8 @@ pub(crate) fn quiet_retry_panics() {
     ONCE.call_once(|| {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
-            if !info.payload().is::<FuseRetry>() {
+            let p = info.payload();
+            if !p.is::<FuseRetry>() && !p.is::<crate::nbe_conv::ProbeAbort>() {
                 prev(info)
             }
         }));

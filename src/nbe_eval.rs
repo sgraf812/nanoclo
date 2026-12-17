@@ -239,6 +239,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub(crate) fn nb_apply(&mut self, depth: u32, f: ValId, a: ValId) -> ValId {
         match self.ctx.nb.get(f) {
             Value::Lam { env, body, .. } => {
+                self.nb_tick();
                 let env2 = self.push_entry_v(env, a);
                 self.nb_eval(depth, env2, body)
             }
@@ -418,6 +419,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if let Some(f) = forced {
             return f;
         }
+        self.nb_tick();
         if self.nat_ext() && self.nb_is_nat_prim(name) {
             if let Some(args) = self.ctx.nb.spine_args(spine) {
                 if let Some(r) = self.nb_nat_red(depth, name, &args, true) {
@@ -507,6 +509,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if let Some(&r) = self.ctx.nb.iota_cache.get(&v) {
             return r;
         }
+        self.nb_tick();
         let r = self.nb_iota_go(depth, v);
         self.ctx.nb.iota_cache.insert(v, r);
         r
@@ -928,6 +931,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let nc = self.ctx.export_file.name_cache;
         if args.len() == 1 && Some(name) == nc.nat_succ {
             let n = self.nb_bignum(depth, args[0], deep)?;
+            self.nb_tick_n(limbs(&n) + 1);
             return self.nb_mk_nat(n + 1u8);
         }
         if args.len() != 2 {
@@ -972,6 +976,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return None;
         }
         let x = self.nb_bignum(depth, args[0], deep)?;
+        // Charge a bound on the work of the operation in 64-bit limbs.
+        let (lx, ly) = (limbs(&x), limbs(&y));
+        self.nb_tick_n(match op {
+            Mul | Div | Mod | Gcd => lx.saturating_mul(ly),
+            Pow => {
+                let r = lx.saturating_mul(y.to_u64().unwrap_or(u64::MAX));
+                r.saturating_mul(r)
+            }
+            Shl => lx.saturating_add(y.to_u64().unwrap_or(u64::MAX) / 64),
+            _ => lx.saturating_add(ly),
+        } + 1);
         match op {
             Add => self.nb_mk_nat(x + y),
             Sub => self.nb_mk_nat(nat_sub(x, y)),
@@ -991,6 +1006,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     fn nb_mk_nat(&mut self, n: BigUint) -> Option<ValId> {
+        self.nb_tick_n(limbs(&n));
         let p = self.ctx.alloc_bignum(n)?;
         Some(self.ctx.nb.mk_nat(p))
     }
@@ -1350,4 +1366,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         self.ctx.nb.const_lvl_cache.insert((name, levels), r);
         r
     }
+}
+
+/// The number of 64-bit limbs of `n`.
+fn limbs(n: &BigUint) -> u64 {
+    n.bits().div_ceil(64)
 }
