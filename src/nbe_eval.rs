@@ -723,9 +723,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
     }
 
+    /// The constructor form of a string literal, charged one step per byte
+    /// the first time.
     pub(crate) fn nb_str_to_ctor(&mut self, depth: u32, s: StringPtr<'t>) -> Option<ValId> {
-        let e = self.ctx.str_lit_to_constructor(s)?;
-        let v = self.nb_eval(depth, VENV_NIL, e);
+        let v = match self.ctx.nb.str_ctor_cache.get(&s) {
+            Some(&v) => v,
+            None => {
+                self.nb_tick_n(self.ctx.read_string(s).len() as u64 + 1);
+                let v = self.ctx.str_lit_to_constructor(s).map(|e| self.nb_eval(depth, VENV_NIL, e));
+                self.ctx.nb.str_ctor_cache.insert(s, v);
+                v
+            }
+        }?;
         Some(self.nb_whnf(depth, v))
     }
 

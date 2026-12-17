@@ -172,6 +172,8 @@ pub(crate) struct Vals<'t> {
     pub(crate) rec_rule_cache: FxHashMap<(ExprPtr<'t>, LevelsPtr<'t>), ValId>,
     /// `stuck application -> what it reduces to`, `None` when it is stuck
     pub(crate) iota_cache: FxHashMap<ValId, Option<ValId>>,
+    /// The constructor form of each string literal expanded so far.
+    pub(crate) str_ctor_cache: FxHashMap<StringPtr<'t>, Option<ValId>>,
     /// `(value, inductive) -> the constructor application it expands to`
     pub(crate) struct_eta_cache: FxHashMap<(ValId, NamePtr<'t>), Option<ValId>>,
     /// `value -> whether an opened binder or free variable occurs in it`
@@ -264,6 +266,7 @@ impl<'t> Vals<'t> {
             const_lvl_cache: new_fx_hash_map(),
             rec_rule_cache: new_fx_hash_map(),
             iota_cache: new_fx_hash_map(),
+            str_ctor_cache: new_fx_hash_map(),
             struct_eta_cache: new_fx_hash_map(),
             open_cache: new_fx_hash_map(),
             type_cache: new_fx_hash_map(),
@@ -329,6 +332,7 @@ impl<'t> Vals<'t> {
         rm(&mut self.const_lvl_cache);
         rm(&mut self.rec_rule_cache);
         rm(&mut self.iota_cache);
+        rm(&mut self.str_ctor_cache);
         rm(&mut self.struct_eta_cache);
         rm(&mut self.open_cache);
         rm(&mut self.type_cache);
