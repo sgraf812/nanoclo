@@ -13,10 +13,10 @@ declaration compares
   f 0 (rep M)   with   f 0 (rep2 (M/2 + 1))
 
 Unfolding the chain answers in Θ(L). A checker that compares the arguments
-of each `f i` first spends Θ(M) on the first comparison, and a checker that
-doubles its budget at each failed comparison spends Θ(2^L) until the budget
-exceeds M. Running at M, 2M, 4M separates a cost that is constant in M from
-one that grows linearly with it.
+of each `f i` before unfolding it spends Θ(M) on each of the L comparisons,
+and a checker that bounds each comparison by a budget B spends Θ(L·min(B, M)).
+Running at M, 2M, 4M separates a cost that is constant in M from one that
+grows linearly with it.
 
 For lean-kernel-arena:
   lean4export discarded-argument-chain.lean > test.jsonl
