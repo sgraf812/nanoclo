@@ -69,15 +69,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             Local { .. } => self.nb_local(e),
             Const { name, levels, .. } => self.nb_const(name, levels),
             App { .. } => {
-                // The whole application chain at once: a lambda head consumes
-                // arguments through the environment, and the first stuck head
-                // takes every remaining argument onto its spine as one value.
+                // The whole application chain at once, one step per argument: a
+                // lambda head consumes arguments through the environment, and the
+                // first stuck head takes every remaining argument onto its spine
+                // as one value.
                 let mut args: smallvec::SmallVec<[ExprPtr<'t>; 8]> = smallvec::SmallVec::new();
                 let mut cursor = e;
                 while let App { fun, arg, .. } = self.ctx.read_expr(cursor) {
                     args.push(arg);
                     cursor = fun;
                 }
+                self.nb_tick_n(args.len() as u64);
                 let mut f = self.nb_eval(depth, env, cursor);
                 let mut i = args.len();
                 while i > 0 {
@@ -129,6 +131,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let mut env = env;
                 let mut cursor = e;
                 while let Let { val, body, .. } = self.ctx.read_expr(cursor) {
+                    self.nb_tick();
                     let v = self.nb_eval(depth, env, val);
                     env = self.push_entry_v(env, v);
                     cursor = body;
