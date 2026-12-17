@@ -14,7 +14,7 @@
 //! congruence settle, and its failures are recorded separately and dropped
 //! with the guess.
 
-use crate::nbe::ConvMode;
+use crate::nbe::{ConvMode, UnifyFrame};
 use crate::tc::{RACE_FUEL, SPEC_BUDGET};
 use crate::env::{Declar, ReducibilityHint};
 use crate::nbe::{ConstKind, Elim, RigidHead, SpineId, ValId, Value};
@@ -50,6 +50,21 @@ fn head_eq(a: RigidHead<'_>, b: RigidHead<'_>) -> bool {
     }
 }
 
+/// The outcome of one step of a comparison: its answer, or the one pair whose
+/// answer it takes unless its own fallback succeeds. `reset` marks the end of
+/// an unfold chain that a doubled probe grant follows, and `args` a pair of
+/// arguments whose constant unfolds if they differ.
+enum Step {
+    Done(bool),
+    Tail { depth: u32, x: ValId, y: ValId, reset: bool, args: bool },
+}
+
+impl Step {
+    fn tail(depth: u32, x: ValId, y: ValId) -> Step {
+        Step::Tail { depth, x, y, reset: false, args: false }
+    }
+}
+
 /// Unwinds a probe that exhausted its fuel.
 pub(crate) struct ProbeAbort;
 
@@ -73,19 +88,33 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             self.ctx.nb.in_conv -= 1;
             return r;
         }
+        // Where each strategy's last attempt stopped: the pair it reached and
+        // the pairs it passed. Every pair passed has the answer of the pair
+        // after it or of its own fallback, so the next attempt of the same
+        // strategy resumes there.
+        let mut reached: [Option<(u32, ValId, ValId, Vec<UnifyFrame>)>; 3] = Default::default();
         let mut fuel = RACE_FUEL;
         loop {
-            for (mode, shift) in RACE_MODES {
+            for (k, (mode, shift)) in RACE_MODES.into_iter().enumerate() {
+                let (d0, x0, y0, frames) = reached[k].take().unwrap_or((depth, x, y, Vec::new()));
                 let nb = &mut self.ctx.nb;
                 nb.conv_mode = mode;
                 nb.race_fuel = Some(fuel >> shift);
                 nb.probe_floor = 0;
                 nb.probe_escalate = 0;
                 nb.in_conv = 1;
+                nb.race_frontier = Some((d0, x0, y0, frames.len()));
+                nb.unify_stack = frames;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    self.nb_unify::<true>(depth, x, y)
+                    self.nb_unify_from::<true>(d0, x0, y0, 0, true)
                 }));
                 let nb = &mut self.ctx.nb;
+                if let (Err(_), Some((d, a, b, len))) = (&res, nb.race_frontier.take()) {
+                    nb.unify_stack.truncate(len);
+                    reached[k] = Some((d, a, b, std::mem::take(&mut nb.unify_stack)));
+                }
+                nb.unify_stack.clear();
+                nb.race_frontier = None;
                 nb.in_conv = 0;
                 nb.race_fuel = None;
                 nb.conv_mode = ConvMode::Probe;
@@ -145,64 +174,144 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     fn nb_unify<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
-        self.ctx.rp.ctrs[11] += 1;
-        let x = self.nb_force(depth, x);
-        let y = self.nb_force(depth, y);
-        if x == y {
-            return true;
-        }
-        self.nb_tick();
-        self.nb_unify_cached::<RIGID>(depth, x, y)
+        let base = self.ctx.nb.unify_stack.len();
+        self.nb_unify_from::<RIGID>(depth, x, y, base, false)
     }
 
-    fn nb_unify_cached<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+    /// Compare `x` and `y` while each step leaves one pair to decide them,
+    /// keeping the pairs passed on `unify_stack` above `base`. Once the last
+    /// pair answers, the pairs passed take that answer innermost first, each
+    /// trying its own fallback if the answer is no. The `root` comparison of
+    /// a race attempt records the pair it reached in `race_frontier`.
+    fn nb_unify_from<const RIGID: bool>(
+        &mut self,
+        mut depth: u32,
+        mut x: ValId,
+        mut y: ValId,
+        base: usize,
+        root: bool,
+    ) -> bool {
+        let mut r;
+        'compare: loop {
+            r = 'answer: {
+                self.ctx.rp.ctrs[11] += 1;
+                x = self.nb_force(depth, x);
+                y = self.nb_force(depth, y);
+                if x == y {
+                    break 'answer true;
+                }
+                self.nb_tick();
+                let (key, neg) = match self.nb_conv_lookup::<RIGID>(x, y) {
+                    Ok(k) => k,
+                    Err(r) => break 'answer r,
+                };
+                match self.nb_unify_step::<RIGID>(depth, x, y) {
+                    Step::Done(r) => {
+                        self.nb_conv_record::<RIGID>(key, neg, r);
+                        break 'answer r;
+                    }
+                    Step::Tail { depth: d, x: x2, y: y2, reset, args } => {
+                        let frame = UnifyFrame { x, y, depth, key, neg, reset, args };
+                        (depth, x, y) = (d, x2, y2);
+                        self.nb_unify_push(frame, depth, x, y, root);
+                        continue 'compare;
+                    }
+                }
+            };
+            while self.ctx.nb.unify_stack.len() > base {
+                let f = self.ctx.nb.unify_stack.pop().unwrap();
+                if f.reset {
+                    self.ctx.nb.probe_escalate = 0;
+                }
+                if !r && RIGID && f.args {
+                    match self.nb_unify_unfold_same(f.depth, f.x, f.y) {
+                        Step::Done(true) => r = true,
+                        Step::Done(false) => {}
+                        Step::Tail { depth: d, x: x2, y: y2, reset, .. } => {
+                            let frame = UnifyFrame { reset, args: false, ..f };
+                            (depth, x, y) = (d, x2, y2);
+                            self.nb_unify_push(frame, depth, x, y, root);
+                            continue 'compare;
+                        }
+                    }
+                }
+                if !r && RIGID {
+                    r = self.nb_unify_fallback(f.depth, f.x, f.y);
+                }
+                self.nb_conv_record::<RIGID>(f.key, f.neg, r);
+            }
+            return r;
+        }
+    }
+
+    fn nb_unify_push(&mut self, frame: UnifyFrame, depth: u32, x: ValId, y: ValId, root: bool) {
+        let nb = &mut self.ctx.nb;
+        nb.unify_stack.push(frame);
+        if root {
+            nb.race_frontier = Some((depth, x, y, nb.unify_stack.len()));
+        }
+    }
+
+    /// The cache key of a pair and whether a failure of it may be recorded,
+    /// or the answer the caches already hold.
+    fn nb_conv_lookup<const RIGID: bool>(
+        &self,
+        x: ValId,
+        y: ValId,
+    ) -> Result<(Option<(ValId, ValId)>, bool), bool> {
         let cacheable =
             is_cacheable(&self.ctx.nb.get(x)) || is_cacheable(&self.ctx.nb.get(y));
         if !cacheable {
-            return self.nb_unify_go::<RIGID>(depth, x, y);
+            return Ok((None, false));
         }
         let key = if x < y { (x, y) } else { (y, x) };
         if self.ctx.nb.conv_pos.contains(&key) {
-            return true;
+            return Err(true);
         }
         // A lambda pair can still be equal after eta expansion, so a failure
         // to match them directly is not a failure of the pair.
-        let neg_eligible = !matches!(self.ctx.nb.get(x), Value::Lam { .. })
+        let neg = !matches!(self.ctx.nb.get(x), Value::Lam { .. })
             && !matches!(self.ctx.nb.get(y), Value::Lam { .. });
-        if RIGID && neg_eligible {
+        if RIGID && neg {
             if self.ctx.nb.conv_neg.contains(&key) {
-                return false;
+                return Err(false);
             }
             if self.ctx.nb.probe_depth > 0 && self.ctx.nb.conv_neg_probe.contains(&key) {
-                return false;
+                return Err(false);
             }
         }
-        let r = self.nb_unify_go::<RIGID>(depth, x, y);
+        Ok((Some(key), neg))
+    }
+
+    fn nb_conv_record<const RIGID: bool>(&mut self, key: Option<(ValId, ValId)>, neg: bool, r: bool) {
+        let Some(key) = key else {
+            return;
+        };
         if r {
             self.ctx.nb.conv_pos.insert(key);
-        } else if RIGID && neg_eligible {
+        } else if RIGID && neg {
             if self.ctx.nb.probe_depth == 0 {
                 self.ctx.nb.conv_neg.insert(key);
             } else {
                 self.ctx.nb.conv_neg_probe.insert(key);
             }
         }
-        r
     }
 
-    fn nb_unify_go<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+    fn nb_unify_step<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> Step {
         if let Some(r) = self.nb_conv_nat::<RIGID>(depth, x, y) {
-            return r;
+            return Step::Done(r);
         }
         if let Some(r) = self.nb_conv_str::<RIGID>(depth, x, y) {
-            return r;
+            return Step::Done(r);
         }
-        if self.nb_unify_direct::<RIGID>(depth, x, y) {
-            return true;
+        match self.nb_unify_direct::<RIGID>(depth, x, y) {
+            Step::Done(false) if RIGID => Step::Done(self.nb_unify_fallback(depth, x, y)),
+            s => s,
         }
-        if !RIGID {
-            return false;
-        }
+    }
+
+    fn nb_unify_fallback(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         if self.nb_proof_irrel(depth, x, y) {
             return true;
         }
@@ -227,24 +336,24 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         self.nb_struct_eta(depth, x, y)
     }
 
-    fn nb_unify_direct<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+    fn nb_unify_direct<const RIGID: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> Step {
         let (vx, vy) = (self.ctx.nb.get(x), self.ctx.nb.get(y));
         match (vx, vy) {
             (Value::Sort { level: lx }, Value::Sort { level: ly }) => {
-                self.ctx.eq_antisymm(lx, ly)
+                Step::Done(self.ctx.eq_antisymm(lx, ly))
             }
-            (Value::NatLit { ptr: px }, Value::NatLit { ptr: py }) => px == py,
-            (Value::StrLit { ptr: px }, Value::StrLit { ptr: py }) => px == py,
+            (Value::NatLit { ptr: px }, Value::NatLit { ptr: py }) => Step::Done(px == py),
+            (Value::StrLit { ptr: px }, Value::StrLit { ptr: py }) => Step::Done(px == py),
 
             (Value::Pi { domain: dx, .. }, Value::Pi { domain: dy, .. }) => {
                 if !self.nb_unify::<RIGID>(depth, dx, dy) {
-                    return false;
+                    return Step::Done(false);
                 }
                 let dom = self.nb_force(depth, dx);
                 let fresh = self.ctx.nb.mk_bvar(depth, dom);
                 let bx = self.nb_open(depth + 1, x, fresh);
                 let by = self.nb_open(depth + 1, y, fresh);
-                self.nb_unify::<RIGID>(depth + 1, bx, by)
+                Step::tail(depth + 1, bx, by)
             }
 
             (Value::Lam { .. }, Value::Lam { .. }) => {
@@ -252,7 +361,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let fresh = self.ctx.nb.mk_bvar(depth, dom);
                 let bx = self.nb_open(depth + 1, x, fresh);
                 let by = self.nb_open(depth + 1, y, fresh);
-                self.nb_unify::<RIGID>(depth + 1, bx, by)
+                Step::tail(depth + 1, bx, by)
             }
 
             (
@@ -270,10 +379,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 if is_iota_head(hx) || is_iota_head(hy) {
                     return self.nb_unify_iota::<RIGID>(depth, x, y, const_heads_match, sx, sy);
                 }
-                if matches!(hx, RigidHead::Const(..)) || matches!(hy, RigidHead::Const(..)) {
-                    return const_heads_match && self.nb_unify_spine::<RIGID>(depth, sx, sy);
+                let heads_match = if matches!(hx, RigidHead::Const(..))
+                    || matches!(hy, RigidHead::Const(..))
+                {
+                    const_heads_match
+                } else {
+                    head_eq(hx, hy)
+                };
+                if !heads_match {
+                    return Step::Done(false);
                 }
-                head_eq(hx, hy) && self.nb_unify_spine::<RIGID>(depth, sx, sy)
+                self.nb_unify_spine_step::<RIGID>(depth, sx, sy)
             }
 
             (
@@ -282,18 +398,27 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             ) => {
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
                 if !RIGID {
-                    return heads_match && self.nb_unify_spine::<false>(depth, sx, sy);
+                    return Step::Done(heads_match && self.nb_unify_spine::<false>(depth, sx, sy));
                 }
-                if heads_match && self.nb_spine_probe(depth, sx, sy) {
-                    return true;
-                }
-                if self.nb_proof_irrel(depth, x, y) {
-                    return true;
+                if heads_match
+                    && self.ctx.nb.conv_mode == ConvMode::Args
+                    && self.ctx.nb.probe_depth == 0
+                {
+                    match self.nb_unify_spine_step::<true>(depth, sx, sy) {
+                        Step::Done(true) => return Step::Done(true),
+                        Step::Tail { depth, x, y, .. } => {
+                            return Step::Tail { depth, x, y, reset: false, args: true };
+                        }
+                        Step::Done(false) => {}
+                    }
+                } else if heads_match && self.nb_spine_probe(depth, sx, sy) {
+                    return Step::Done(true);
                 }
                 if heads_match {
-                    let r = self.nb_unfold_pair(depth, x, y);
-                    self.ctx.nb.probe_escalate = 0;
-                    return r;
+                    return self.nb_unify_unfold_same(depth, x, y);
+                }
+                if self.nb_proof_irrel(depth, x, y) {
+                    return Step::Done(true);
                 }
                 // Unfold the one whose definition is nearer the leaves, so
                 // the two meet at a shared subterm rather than at normal
@@ -311,29 +436,29 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
             (Value::Unfold { .. }, _) if RIGID => {
                 if self.nb_proof_irrel(depth, x, y) {
-                    return true;
+                    return Step::Done(true);
                 }
                 let mut x2 = self.nb_unfold(depth, x);
                 if x2 == x {
                     x2 = self.nb_unfold_demand(depth, x);
                     if x2 == x {
-                        return false;
+                        return Step::Done(false);
                     }
                 }
-                self.nb_unify::<true>(depth, x2, y)
+                Step::tail(depth, x2, y)
             }
             (_, Value::Unfold { .. }) if RIGID => {
                 if self.nb_proof_irrel(depth, x, y) {
-                    return true;
+                    return Step::Done(true);
                 }
                 let mut y2 = self.nb_unfold(depth, y);
                 if y2 == y {
                     y2 = self.nb_unfold_demand(depth, y);
                     if y2 == y {
-                        return false;
+                        return Step::Done(false);
                     }
                 }
-                self.nb_unify::<true>(depth, x, y2)
+                Step::tail(depth, x, y2)
             }
 
             (Value::Rigid { head: RigidHead::Const(k, ..), spine: sx }, _)
@@ -341,72 +466,87 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             {
                 let _ = sx;
                 if self.nb_proof_irrel(depth, x, y) {
-                    return true;
+                    return Step::Done(true);
                 }
                 match self.nb_iota(depth, x) {
-                    Some(x2) => self.nb_unify::<true>(depth, x2, y),
-                    None => false,
+                    Some(x2) => Step::tail(depth, x2, y),
+                    None => Step::Done(false),
                 }
             }
             (_, Value::Rigid { head: RigidHead::Const(k, ..), .. })
                 if RIGID && matches!(k, ConstKind::Recursor | ConstKind::QuotConst) =>
             {
                 if self.nb_proof_irrel(depth, x, y) {
-                    return true;
+                    return Step::Done(true);
                 }
                 match self.nb_iota(depth, y) {
-                    Some(y2) => self.nb_unify::<true>(depth, x, y2),
-                    None => false,
+                    Some(y2) => Step::tail(depth, x, y2),
+                    None => Step::Done(false),
                 }
             }
 
-            _ => false,
+            _ => Step::Done(false),
+        }
+    }
+
+    /// Two applications of one constant whose arguments differ: compare
+    /// them as proofs, else unfold both.
+    fn nb_unify_unfold_same(&mut self, depth: u32, x: ValId, y: ValId) -> Step {
+        if self.nb_proof_irrel(depth, x, y) {
+            return Step::Done(true);
+        }
+        match self.nb_unfold_pair(depth, x, y) {
+            Step::Tail { depth, x, y, .. } => Step::Tail { depth, x, y, reset: true, args: false },
+            Step::Done(r) => {
+                self.ctx.nb.probe_escalate = 0;
+                Step::Done(r)
+            }
         }
     }
 
     /// Unfold `x` if `LEFT`, else `y`, and compare again. If that side turns
     /// out not to unfold, try the other.
-    fn nb_unfold_one<const LEFT: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+    fn nb_unfold_one<const LEFT: bool>(&mut self, depth: u32, x: ValId, y: ValId) -> Step {
         let (first, second) = if LEFT { (x, y) } else { (y, x) };
         let f2 = self.nb_unfold(depth, first);
         if f2 != first {
             return if LEFT {
-                self.nb_unify::<true>(depth, f2, y)
+                Step::tail(depth, f2, y)
             } else {
-                self.nb_unify::<true>(depth, x, f2)
+                Step::tail(depth, x, f2)
             };
         }
         let s2 = self.nb_unfold(depth, second);
         if s2 != second {
             return if LEFT {
-                self.nb_unify::<true>(depth, first, s2)
+                Step::tail(depth, first, s2)
             } else {
-                self.nb_unify::<true>(depth, s2, first)
+                Step::tail(depth, s2, first)
             };
         }
         let d2 = self.nb_unfold_demand(depth, first);
         if d2 == first {
-            return false;
+            return Step::Done(false);
         }
         if LEFT {
-            self.nb_unify::<true>(depth, d2, y)
+            Step::tail(depth, d2, y)
         } else {
-            self.nb_unify::<true>(depth, x, d2)
+            Step::tail(depth, x, d2)
         }
     }
 
-    fn nb_unfold_pair(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+    fn nb_unfold_pair(&mut self, depth: u32, x: ValId, y: ValId) -> Step {
         let x2 = self.nb_unfold(depth, x);
         let y2 = self.nb_unfold(depth, y);
         if x2 == x && y2 == y {
             let f1 = self.nb_unfold_demand(depth, x);
             let f2 = self.nb_unfold_demand(depth, y);
             if f1 == x && f2 == y {
-                return false;
+                return Step::Done(false);
             }
-            return self.nb_unify::<true>(depth, f1, f2);
+            return Step::tail(depth, f1, f2);
         }
-        self.nb_unify::<true>(depth, x2, y2)
+        Step::tail(depth, x2, y2)
     }
 
     fn nb_unify_iota<const RIGID: bool>(
@@ -417,24 +557,25 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         heads_match: bool,
         sx: SpineId,
         sy: SpineId,
-    ) -> bool {
+    ) -> Step {
         if !RIGID {
-            return heads_match && self.nb_unify_spine::<false>(depth, sx, sy);
+            return Step::Done(heads_match && self.nb_unify_spine::<false>(depth, sx, sy));
         }
         if heads_match && self.nb_spine_probe(depth, sx, sy) {
-            return true;
+            return Step::Done(true);
         }
         if self.nb_proof_irrel(depth, x, y) {
-            return true;
+            return Step::Done(true);
         }
         let x2 = self.nb_iota(depth, x).unwrap_or(x);
         let y2 = self.nb_iota(depth, y).unwrap_or(y);
         if x2 != x || y2 != y {
-            let r = self.nb_unify::<true>(depth, x2, y2);
-            self.ctx.nb.probe_escalate = 0;
-            return r;
+            return Step::Tail { depth, x: x2, y: y2, reset: true, args: false };
         }
-        heads_match && self.nb_unify_spine::<true>(depth, sx, sy)
+        if !heads_match {
+            return Step::Done(false);
+        }
+        self.nb_unify_spine_step::<RIGID>(depth, sx, sy)
     }
 
     /// Compare the arguments of two applications of one constant, recording
@@ -469,12 +610,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         .max(nb.probe_floor);
         self.ctx.nb.probe_fuel = granted;
         let in_conv = self.ctx.nb.in_conv;
+        let stack_height = self.ctx.nb.unify_stack.len();
         self.ctx.nb.probe_depth = 1;
         let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             self.nb_unify_spine::<true>(depth, sx, sy)
         }));
         self.ctx.nb.probe_depth = 0;
         self.ctx.nb.in_conv = in_conv;
+        self.ctx.nb.unify_stack.truncate(stack_height);
         if !self.ctx.nb.conv_neg_probe.is_empty() {
             self.ctx.nb.conv_neg_probe.clear();
         }
@@ -508,6 +651,31 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             return false;
         }
         self.nb_unify_spine_go::<RIGID>(depth, sx, sy)
+    }
+
+    /// `nb_unify_spine`, leaving the outermost argument pair to the caller.
+    fn nb_unify_spine_step<const RIGID: bool>(&mut self, depth: u32, sx: SpineId, sy: SpineId) -> Step {
+        if sx == sy {
+            return Step::Done(true);
+        }
+        if self.ctx.nb.spine_len(sx) != self.ctx.nb.spine_len(sy) {
+            return Step::Done(false);
+        }
+        let nx = &self.ctx.nb.spines[sx as usize];
+        let ny = &self.ctx.nb.spines[sy as usize];
+        let (ex, ey) = (nx.elim, ny.elim);
+        let (px, py) = (nx.parent, ny.parent);
+        if !self.nb_unify_spine_go::<RIGID>(depth, px, py) {
+            return Step::Done(false);
+        }
+        match (ex, ey) {
+            (Elim::App(a), Elim::App(b)) => Step::tail(depth, a, b),
+            (
+                Elim::Proj { ty_name: tx, idx: ix },
+                Elim::Proj { ty_name: ty, idx: iy },
+            ) => Step::Done(tx == ty && ix == iy),
+            _ => Step::Done(false),
+        }
     }
 
     /// Walk two equal-length spines innermost elimination first. Spines are

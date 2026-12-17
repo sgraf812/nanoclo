@@ -98,6 +98,21 @@ pub(crate) enum Value<'t> {
     Thunk { env: VEnvId, expr: ExprPtr<'t>, forced: Option<ValId> },
 }
 
+/// A pair whose answer is the answer of the pair compared after it, unless
+/// its own fallback succeeds; see `nb_unify_from`.
+#[derive(Clone, Copy)]
+pub(crate) struct UnifyFrame {
+    pub(crate) x: ValId,
+    pub(crate) y: ValId,
+    pub(crate) depth: u32,
+    pub(crate) key: Option<(ValId, ValId)>,
+    pub(crate) neg: bool,
+    pub(crate) reset: bool,
+    /// The pair after this one holds the arguments of two applications of
+    /// one constant, and unfolding the constant comes before the fallback.
+    pub(crate) args: bool,
+}
+
 /// How a conversion treats two applications of one constant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ConvMode {
@@ -194,6 +209,12 @@ pub(crate) struct Vals<'t> {
     /// Steps the running attempt at a top-level conversion may still take,
     /// inside probes and outside, or `None` outside such an attempt.
     pub(crate) race_fuel: Option<u64>,
+    /// The pairs a comparison passed and whose answers wait for the pair
+    /// it compares now.
+    pub(crate) unify_stack: Vec<UnifyFrame>,
+    /// The pair the root comparison of a race attempt reached, with its depth
+    /// and the height of `unify_stack` below it.
+    pub(crate) race_frontier: Option<(u32, ValId, ValId, usize)>,
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
@@ -257,6 +278,8 @@ impl<'t> Vals<'t> {
             probe_floor: 0,
             conv_mode: ConvMode::Probe,
             race_fuel: None,
+            unify_stack: Vec::new(),
+            race_frontier: None,
             in_conv: 0,
             fuse: false,
             wrap_count: 0,
@@ -320,6 +343,8 @@ impl<'t> Vals<'t> {
         self.probe_floor = 0;
         self.conv_mode = ConvMode::Probe;
         self.race_fuel = None;
+        self.unify_stack.clear();
+        self.race_frontier = None;
         self.wrap_count = 0;
     }
 
