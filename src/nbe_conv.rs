@@ -14,7 +14,7 @@
 //! congruence settle, and its failures are recorded separately and dropped
 //! with the guess.
 
-use crate::tc::SPEC_BUDGET;
+use crate::tc::{SPEC_BUDGET, SPEC_CREDIT, SPEC_CREDIT_RATE};
 use crate::env::{Declar, ReducibilityHint};
 use crate::nbe::{ConstKind, Elim, RigidHead, SpineId, ValId, Value};
 use crate::tc::TypeChecker;
@@ -92,6 +92,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 std::panic::panic_any(ProbeAbort);
             }
             nb.probe_fuel -= n;
+        } else {
+            nb.work_done = nb.work_done.saturating_add(n);
         }
     }
 
@@ -404,13 +406,23 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         // An aborted probe hands its doubled grant one step down the unfold
         // chain. An independent probe starts at the base, raised to the
-        // largest grant that succeeded in this conversion.
-        let granted = if self.ctx.nb.probe_escalate > 0 {
-            std::mem::take(&mut self.ctx.nb.probe_escalate)
+        // largest grant that succeeded in this conversion. Above the base,
+        // the grant is limited by the credit.
+        let nb = &mut self.ctx.nb;
+        let wanted = if nb.probe_escalate > 0 {
+            std::mem::take(&mut nb.probe_escalate)
         } else {
             SPEC_BUDGET
         }
-        .max(self.ctx.nb.probe_floor);
+        .max(nb.probe_floor);
+        let credit = SPEC_CREDIT
+            .saturating_add(SPEC_CREDIT_RATE.saturating_mul(nb.work_done))
+            .saturating_sub(nb.work_speculated);
+        let granted = wanted.min(credit).max(SPEC_BUDGET);
+        if granted < wanted {
+            self.ctx.rp.ctrs[26] += 1;
+        }
+        let escalated = granted > SPEC_BUDGET;
         self.ctx.nb.probe_fuel = granted;
         let in_conv = self.ctx.nb.in_conv;
         self.ctx.nb.probe_depth = 1;
@@ -424,6 +436,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         match res {
             Ok(r) => {
+                if escalated {
+                    let spent = granted - self.ctx.nb.probe_fuel;
+                    let nb = &mut self.ctx.nb;
+                    nb.work_speculated = nb.work_speculated.saturating_add(spent);
+                }
                 if r {
                     self.ctx.nb.probe_floor = self.ctx.nb.probe_floor.max(granted);
                 } else {
@@ -438,8 +455,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
                 self.ctx.rp.ctrs[24] += 1;
                 self.ctx.nb.probe_fail.insert(key);
-                const ESCALATE_CAP: u64 = 1 << 20;
-                self.ctx.nb.probe_escalate = (granted * 2).min(ESCALATE_CAP);
+                let nb = &mut self.ctx.nb;
+                if escalated {
+                    nb.work_speculated = nb.work_speculated.saturating_add(granted);
+                }
+                nb.probe_escalate = granted.saturating_mul(2);
                 false
             }
         }
