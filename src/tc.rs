@@ -18,13 +18,11 @@ use std::error::Error;
 /// sizes the base, `discarded-argument` pays it once per wrong guess.
 pub(crate) const SPEC_BUDGET: u64 = 4096;
 
-/// Steps that probes granted more than `SPEC_BUDGET` may spend in a
-/// declaration before any other work is done, and the steps each step of
-/// other work adds to that allowance. Every probe thus costs at most
-/// `SPEC_BUDGET` beyond a constant factor of the work outside probes, which
-/// is part of the work that unfolding alone performs.
-pub(crate) const SPEC_CREDIT: u64 = 1 << 20;
-pub(crate) const SPEC_CREDIT_RATE: u64 = 8;
+/// The fuel of the first cycle of attempts at a top-level conversion. The
+/// fuel doubles with each cycle, so a conversion costs at most a constant
+/// factor more than the cheapest strategy of `RACE_MODES` alone, plus a
+/// constant factor of `RACE_FUEL`.
+pub(crate) const RACE_FUEL: u64 = 1 << 16;
 
 
 use Expr::*;

@@ -168,7 +168,7 @@ pub fn ctrs_report() -> String {
         "push_entry", "eq_mod", "eqm_hit", "eqm_miss", "eqm_fast", "eqm_nomemo",
         "inf_hit", "inf_miss", "inf_var_val", "inf_var_neu",
         "inf_local", "inf_sort", "inf_const",
-        "spec_fail", "spec_abort", "probe_fail_hit", "probe_skip",
+        "spec_fail", "spec_abort", "probe_fail_hit", "race_abort",
     ];
     let mut out = String::new();
     for (n, c) in NAMES.iter().zip(G_CTRS.iter()) {

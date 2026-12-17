@@ -98,6 +98,18 @@ pub(crate) enum Value<'t> {
     Thunk { env: VEnvId, expr: ExprPtr<'t>, forced: Option<ValId> },
 }
 
+/// How a conversion treats two applications of one constant.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ConvMode {
+    /// Compare the arguments under a grant that doubles with each probe that
+    /// exhausts it, then unfold.
+    Probe,
+    /// Unfold.
+    Unfold,
+    /// Compare the arguments without a grant, then unfold.
+    Args,
+}
+
 pub(crate) struct SpineNode<'t> {
     pub(crate) elim: Elim<'t>,
     pub(crate) parent: SpineId,
@@ -177,11 +189,11 @@ pub(crate) struct Vals<'t> {
     /// The largest grant that a probe in the running top-level conversion
     /// succeeded with; every later probe in it starts at least here.
     pub(crate) probe_floor: u64,
-    /// Steps taken outside any probe in this declaration.
-    pub(crate) work_done: u64,
-    /// Steps spent in this declaration by probes granted more than
-    /// `SPEC_BUDGET`.
-    pub(crate) work_speculated: u64,
+    /// The strategy of the running attempt at a top-level conversion.
+    pub(crate) conv_mode: ConvMode,
+    /// Steps the running attempt at a top-level conversion may still take,
+    /// inside probes and outside, or `None` outside such an attempt.
+    pub(crate) race_fuel: Option<u64>,
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
@@ -243,8 +255,8 @@ impl<'t> Vals<'t> {
             probe_fuel: 0,
             probe_escalate: 0,
             probe_floor: 0,
-            work_done: 0,
-            work_speculated: 0,
+            conv_mode: ConvMode::Probe,
+            race_fuel: None,
             in_conv: 0,
             fuse: false,
             wrap_count: 0,
@@ -306,8 +318,8 @@ impl<'t> Vals<'t> {
         self.probe_fuel = 0;
         self.probe_escalate = 0;
         self.probe_floor = 0;
-        self.work_done = 0;
-        self.work_speculated = 0;
+        self.conv_mode = ConvMode::Probe;
+        self.race_fuel = None;
         self.wrap_count = 0;
     }
 

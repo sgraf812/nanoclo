@@ -14,7 +14,8 @@
 //! congruence settle, and its failures are recorded separately and dropped
 //! with the guess.
 
-use crate::tc::{SPEC_BUDGET, SPEC_CREDIT, SPEC_CREDIT_RATE};
+use crate::nbe::ConvMode;
+use crate::tc::{RACE_FUEL, SPEC_BUDGET};
 use crate::env::{Declar, ReducibilityHint};
 use crate::nbe::{ConstKind, Elim, RigidHead, SpineId, ValId, Value};
 use crate::tc::TypeChecker;
@@ -52,15 +53,57 @@ fn head_eq(a: RigidHead<'_>, b: RigidHead<'_>) -> bool {
 /// Unwinds a probe that exhausted its fuel.
 pub(crate) struct ProbeAbort;
 
+/// Unwinds an attempt at a top-level conversion that exhausted its fuel.
+pub(crate) struct RaceAbort;
+
+/// The attempts of one cycle, each with the share `fuel >> shift` of the
+/// cycle's fuel.
+const RACE_MODES: [(ConvMode, u32); 3] =
+    [(ConvMode::Probe, 0), (ConvMode::Args, 0), (ConvMode::Unfold, 3)];
+
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
+    /// A top-level conversion runs the attempts of `RACE_MODES` in turn, in
+    /// cycle i with its share of `RACE_FUEL · 2^i` steps, and returns the
+    /// answer of the first attempt that finishes. An exhausted attempt
+    /// unwinds, and the results it completed stay in the caches.
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
-        if self.ctx.nb.in_conv == 0 {
-            self.ctx.nb.probe_floor = 0;
+        if self.ctx.nb.in_conv > 0 {
+            self.ctx.nb.in_conv += 1;
+            let r = self.nb_unify::<true>(depth, x, y);
+            self.ctx.nb.in_conv -= 1;
+            return r;
         }
-        self.ctx.nb.in_conv += 1;
-        let r = self.nb_unify::<true>(depth, x, y);
-        self.ctx.nb.in_conv -= 1;
-        r
+        let mut fuel = RACE_FUEL;
+        loop {
+            for (mode, shift) in RACE_MODES {
+                let nb = &mut self.ctx.nb;
+                nb.conv_mode = mode;
+                nb.race_fuel = Some(fuel >> shift);
+                nb.probe_floor = 0;
+                nb.probe_escalate = 0;
+                nb.in_conv = 1;
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    self.nb_unify::<true>(depth, x, y)
+                }));
+                let nb = &mut self.ctx.nb;
+                nb.in_conv = 0;
+                nb.race_fuel = None;
+                nb.conv_mode = ConvMode::Probe;
+                nb.probe_depth = 0;
+                nb.probe_fuel = 0;
+                nb.conv_neg_probe.clear();
+                match res {
+                    Ok(r) => return r,
+                    Err(payload) => {
+                        if !payload.is::<RaceAbort>() {
+                            std::panic::resume_unwind(payload);
+                        }
+                        self.ctx.rp.ctrs[26] += 1;
+                    }
+                }
+            }
+            fuel = fuel.saturating_mul(2);
+        }
     }
 
     /// `nb_conv` outside the budget of any enclosing probe.
@@ -86,14 +129,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     #[inline]
     pub(crate) fn nb_tick_n(&mut self, n: u64) {
         let nb = &mut self.ctx.nb;
+        if let Some(f) = nb.race_fuel {
+            if f < n {
+                std::panic::panic_any(RaceAbort);
+            }
+            nb.race_fuel = Some(f - n);
+        }
         if nb.probe_depth > 0 {
             if nb.probe_fuel < n {
                 self.ctx.rp.ctrs[23] += 1;
                 std::panic::panic_any(ProbeAbort);
             }
             nb.probe_fuel -= n;
-        } else {
-            nb.work_done = nb.work_done.saturating_add(n);
         }
     }
 
@@ -393,8 +440,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// Compare the arguments of two applications of one constant, recording
     /// failures apart so that they are dropped when the guess is.
     fn nb_spine_probe(&mut self, depth: u32, sx: SpineId, sy: SpineId) -> bool {
+        let mode = self.ctx.nb.conv_mode;
+        if mode == ConvMode::Unfold {
+            return false;
+        }
         let key = if sx < sy { (sx, sy) } else { (sy, sx) };
-        if self.ctx.nb.probe_fail.contains(&key) {
+        if mode == ConvMode::Probe && self.ctx.nb.probe_fail.contains(&key) {
             self.ctx.rp.ctrs[25] += 1;
             return false;
         }
@@ -406,23 +457,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         // An aborted probe hands its doubled grant one step down the unfold
         // chain. An independent probe starts at the base, raised to the
-        // largest grant that succeeded in this conversion. Above the base,
-        // the grant is limited by the credit.
+        // largest grant that succeeded in this conversion.
         let nb = &mut self.ctx.nb;
-        let wanted = if nb.probe_escalate > 0 {
+        let granted = if mode == ConvMode::Args {
+            u64::MAX
+        } else if nb.probe_escalate > 0 {
             std::mem::take(&mut nb.probe_escalate)
         } else {
             SPEC_BUDGET
         }
         .max(nb.probe_floor);
-        let credit = SPEC_CREDIT
-            .saturating_add(SPEC_CREDIT_RATE.saturating_mul(nb.work_done))
-            .saturating_sub(nb.work_speculated);
-        let granted = wanted.min(credit).max(SPEC_BUDGET);
-        if granted < wanted {
-            self.ctx.rp.ctrs[26] += 1;
-        }
-        let escalated = granted > SPEC_BUDGET;
         self.ctx.nb.probe_fuel = granted;
         let in_conv = self.ctx.nb.in_conv;
         self.ctx.nb.probe_depth = 1;
@@ -436,11 +480,6 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         match res {
             Ok(r) => {
-                if escalated {
-                    let spent = granted - self.ctx.nb.probe_fuel;
-                    let nb = &mut self.ctx.nb;
-                    nb.work_speculated = nb.work_speculated.saturating_add(spent);
-                }
                 if r {
                     self.ctx.nb.probe_floor = self.ctx.nb.probe_floor.max(granted);
                 } else {
@@ -455,11 +494,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
                 self.ctx.rp.ctrs[24] += 1;
                 self.ctx.nb.probe_fail.insert(key);
-                let nb = &mut self.ctx.nb;
-                if escalated {
-                    nb.work_speculated = nb.work_speculated.saturating_add(granted);
-                }
-                nb.probe_escalate = granted.saturating_mul(2);
+                self.ctx.nb.probe_escalate = granted.saturating_mul(2);
                 false
             }
         }
