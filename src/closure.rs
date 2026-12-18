@@ -355,6 +355,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// Extend an environment with an evaluated entry. Everything the new
     /// node holds comes from the parent node, so a miss costs one probe.
     pub(crate) fn push_entry_v(&mut self, env: EnvId, v: crate::nbe::ValId) -> EnvId {
+        self.ctx.nb.tick(1);
         self.ctx.rp.ctrs[10] += 1;
         let key = pack_entry_key(env, Entry::V(v));
         let crate::closure::CloState { envs, env_intern, .. } = &mut self.ctx.rp;
@@ -380,6 +381,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     pub(crate) fn push_entry(&mut self, env: EnvId, entry: Entry<'t>) -> EnvId {
+        self.ctx.nb.tick(1);
         self.ctx.rp.ctrs[10] += 1;
         // The entry is part of the identity of every environment built on
         // top of it, so it enters in normal form: a value that reads nothing

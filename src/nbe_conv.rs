@@ -128,8 +128,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// stack of its own and suspends after every turn, of `RACE_SLICE_FIRST`
     /// steps in the first round, doubling each round up to `RACE_SLICE`. The
     /// first turn of `Args` runs `RACE_CREDIT` steps longer. The credit earns
-    /// 1/4 of every step the checker takes outside the attempts that lose,
-    /// and pays for the steps of that first turn beyond its slice when
+    /// 1/4 of the steps of every attempt that wins, and pays for the steps of that first turn beyond its slice when
     /// `Unfold` wins. With `W` the steps of a check that picks the cheaper
     /// strategy for every conversion, the check takes at most `2W + W/4`
     /// steps plus a few for each conversion. The first answer wins, an
@@ -171,7 +170,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let nb = &mut self.ctx.nb;
                 nb.conv_mode = modes[k];
                 let fuel = if !started[0] { slice + RACE_CREDIT.get() } else { slice };
-                nb.race_fuel = Some(fuel);
+                nb.race_fuel = fuel;
                 std::mem::swap(&mut nb.unify_stack, &mut states[k].unify_stack);
                 nb.in_conv = states[k].in_conv;
                 nb.wrap_count = states[k].wrap_count;
@@ -186,7 +185,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     Ok(res) => res,
                     Err(payload) => {
                         nb.race_yield = std::ptr::null();
-                        nb.race_fuel = None;
+                        nb.race_fuel = u64::MAX;
                         nb.in_conv = 0;
                         nb.conv_mode = ConvMode::Args;
                         nb.unify_stack.clear();
@@ -203,7 +202,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 states[k].in_conv = nb.in_conv;
                 states[k].wrap_count = nb.wrap_count;
                 nb.race_yield = std::ptr::null();
-                let used = fuel - nb.race_fuel.unwrap_or(0);
+                let used = fuel - nb.race_fuel;
                 used_by[k] += used;
                 if first && k == 0 {
                     head_start = used.saturating_sub(slice);
@@ -219,7 +218,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             // is checked again with fusion.
             if gave_up == [true, true] {
                 let nb = &mut self.ctx.nb;
-                nb.race_fuel = None;
+                nb.race_fuel = u64::MAX;
                 nb.in_conv = 0;
                 nb.conv_mode = ConvMode::Args;
                 nb.unify_stack.clear();
@@ -232,12 +231,10 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         };
         let nb = &mut self.ctx.nb;
         nb.wrap_count = states[winner.0].wrap_count;
-        let earned = nb.ticks - nb.ticks_credited - used_by[1 - winner.0];
         let spent = if winner.0 == 1 { head_start } else { 0 };
-        RACE_CREDIT.set((RACE_CREDIT.get() + earned / 4).saturating_sub(spent));
-        nb.ticks_credited = nb.ticks;
+        RACE_CREDIT.set((RACE_CREDIT.get() + used_by[winner.0] / 4).saturating_sub(spent));
         nb.in_conv = 0;
-        nb.race_fuel = None;
+        nb.race_fuel = u64::MAX;
         nb.conv_mode = ConvMode::Args;
         nb.unify_stack.clear();
         let loser = 1 - winner.0;
@@ -276,22 +273,10 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     /// Charge `n` steps at once, for an operation whose work grows with the
-    /// size of its operands. An attempt whose slice runs out suspends, and
-    /// continues here once `nb_conv` resumes it with a fresh slice.
+    /// size of its operands; see `Vals::tick`.
     #[inline]
     pub(crate) fn nb_tick_n(&mut self, n: u64) {
-        let nb = &mut self.ctx.nb;
-        nb.ticks += n;
-        if let Some(f) = nb.race_fuel {
-            if f < n {
-                let yielder = nb.race_yield;
-                // SAFETY: `race_yield` is the yielder of the running attempt.
-                unsafe { (*yielder).suspend(Turn::Slice) };
-                self.ctx.nb.race_yield = yielder;
-                return;
-            }
-            nb.race_fuel = Some(f - n);
-        }
+        self.ctx.nb.tick(n);
     }
 
     fn nb_unify(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
@@ -692,6 +677,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             (sx, sy) = (nx.parent, ny.parent);
             match (ex, ey) {
                 (Elim::App(a), Elim::App(b)) => {
+                    self.nb_tick();
                     self.ctx.nb.unify_stack.push(UnifyFrame::Next { depth, x: a, y: b });
                 }
                 (

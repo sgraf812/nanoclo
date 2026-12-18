@@ -197,17 +197,13 @@ pub(crate) struct Vals<'t> {
     /// The strategy of the running attempt at a top-level conversion.
     pub(crate) conv_mode: ConvMode,
     /// Steps the running attempt at a top-level conversion may still take in
-    /// its slice, or `None` outside such an attempt.
-    pub(crate) race_fuel: Option<u64>,
+    /// its slice, or `u64::MAX` outside such an attempt.
+    pub(crate) race_fuel: u64,
     /// The frames of the running comparisons.
     pub(crate) unify_stack: Vec<UnifyFrame>,
     /// The yielder of the running attempt at a top-level conversion, or null
     /// outside such an attempt.
     pub(crate) race_yield: *const crate::nbe_conv::RaceYielder,
-    /// Steps charged so far, and the part of them already credited to the
-    /// race credit of `nb_conv`.
-    pub(crate) ticks: u64,
-    pub(crate) ticks_credited: u64,
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
@@ -265,11 +261,9 @@ impl<'t> Vals<'t> {
             conv_pos: new_fx_hash_set(),
             conv_neg: new_fx_hash_set(),
             conv_mode: ConvMode::Args,
-            race_fuel: None,
+            race_fuel: u64::MAX,
             unify_stack: Vec::new(),
             race_yield: std::ptr::null(),
-            ticks: 0,
-            ticks_credited: 0,
             in_conv: 0,
             fuse: false,
             wrap_count: 0,
@@ -327,7 +321,7 @@ impl<'t> Vals<'t> {
         rs(&mut self.conv_pos);
         rs(&mut self.conv_neg);
         self.conv_mode = ConvMode::Args;
-        self.race_fuel = None;
+        self.race_fuel = u64::MAX;
         self.unify_stack.clear();
         self.wrap_count = 0;
     }
@@ -349,6 +343,7 @@ impl<'t> Vals<'t> {
     /// Extend an environment. Interned, so an environment built twice the
     /// same way is the same environment.
     pub(crate) fn spine_snoc(&mut self, parent: SpineId, elim: Elim<'t>) -> SpineId {
+        self.tick(1);
         match elim {
             Elim::App(a) => {
                 let Vals { spines, spine_intern_app, .. } = self;
@@ -429,7 +424,34 @@ impl<'t> Vals<'t> {
 
     // ---- interned constructors ----
 
+    /// Charge `n` steps to the running attempt at a top-level conversion.
+    /// Every constructor below charges one, so a step is a bounded amount of
+    /// work. A charge larger than what is left of the slice suspends the
+    /// attempt as often as it takes to pay it in full.
+    #[inline]
+    pub(crate) fn tick(&mut self, mut n: u64) {
+        while n > self.race_fuel {
+            n -= self.race_fuel;
+            self.race_fuel = 0;
+            self.suspend();
+        }
+        self.race_fuel -= n;
+    }
+
+    /// Suspend the running attempt. The other attempt changes `self` before
+    /// this returns, so the suspension is a call that receives `self` and is
+    /// never inlined: no caller keeps a field of `self` across it.
+    #[inline(never)]
+    fn suspend(&mut self) {
+        let yielder = std::hint::black_box(self.race_yield);
+        // SAFETY: `race_yield` is the yielder of the running attempt.
+        unsafe { (*yielder).suspend(crate::nbe_conv::Turn::Slice) };
+        self.race_yield = yielder;
+        std::hint::black_box(&mut *self);
+    }
+
     pub(crate) fn mk_rigid(&mut self, head: RigidHead<'t>, spine: SpineId) -> ValId {
+        self.tick(1);
         let Vals { vals, rigid_intern, .. } = self;
         match rigid_intern.entry((head, spine)) {
             std::collections::hash_map::Entry::Occupied(o) => *o.get(),
@@ -455,6 +477,7 @@ impl<'t> Vals<'t> {
         levels: LevelsPtr<'t>,
         spine: SpineId,
     ) -> ValId {
+        self.tick(1);
         let Vals { vals, unfold_intern, .. } = self;
         match unfold_intern.entry((name, levels, spine)) {
             std::collections::hash_map::Entry::Occupied(o) => *o.get(),
@@ -475,6 +498,7 @@ impl<'t> Vals<'t> {
         env: VEnvId,
         body: ExprPtr<'t>,
     ) -> ValId {
+        self.tick(1);
         let Vals { vals, lam_intern, .. } = self;
         match lam_intern.entry((binder_type, env, body)) {
             std::collections::hash_map::Entry::Occupied(o) => *o.get(),
@@ -502,6 +526,7 @@ impl<'t> Vals<'t> {
         env: VEnvId,
         body: ExprPtr<'t>,
     ) -> ValId {
+        self.tick(1);
         let Vals { vals, pi_intern, .. } = self;
         match pi_intern.entry((domain, env, body)) {
             std::collections::hash_map::Entry::Occupied(o) => *o.get(),
@@ -515,6 +540,7 @@ impl<'t> Vals<'t> {
     }
 
     pub(crate) fn mk_sort(&mut self, level: LevelPtr<'t>) -> ValId {
+        self.tick(1);
         if let Some(&v) = self.sort_intern.get(&level) {
             return v;
         }
@@ -524,6 +550,7 @@ impl<'t> Vals<'t> {
     }
 
     pub(crate) fn mk_nat(&mut self, ptr: BigUintPtr<'t>) -> ValId {
+        self.tick(1);
         if let Some(&v) = self.nat_intern.get(&ptr) {
             return v;
         }
@@ -533,6 +560,7 @@ impl<'t> Vals<'t> {
     }
 
     pub(crate) fn mk_str(&mut self, ptr: StringPtr<'t>) -> ValId {
+        self.tick(1);
         if let Some(&v) = self.str_intern.get(&ptr) {
             return v;
         }
@@ -551,6 +579,7 @@ impl<'t> Vals<'t> {
         env: VEnvId,
         expr: ExprPtr<'t>,
     ) -> ValId {
+        self.tick(1);
         let Vals { vals, thunk_intern, .. } = self;
         match thunk_intern.entry((key_env, expr)) {
             std::collections::hash_map::Entry::Occupied(o) => *o.get(),
