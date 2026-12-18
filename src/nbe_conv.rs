@@ -589,9 +589,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     }
 
     /// The shared attempt meets a pair where the strategies differ, with its
-    /// frame on top of the frames. If the pair belongs to the top-level
-    /// conversion, `ConvMode::Unfold` starts from a copy of the frames below
-    /// it; otherwise it starts from the beginning.
+    /// frame on top of the frames. If every frame belongs to the run of the
+    /// top-level conversion, the other attempts start from a copy of the
+    /// frames below the pair; otherwise they start from the beginning.
     fn nb_fork(&mut self, depth: u32, x: ValId, y: ValId) {
         let nb = &mut self.ctx.nb;
         nb.race_shared = false;
@@ -635,7 +635,13 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     fn nb_unify(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         let base = self.ctx.nb.unify_stack.len();
-        self.nb_unify_run(Resume::Compare(depth, x, y), base)
+        if base == 0 {
+            return self.nb_unify_run(Resume::Compare(depth, x, y), 0);
+        }
+        self.ctx.nb.in_conv += 1;
+        let r = self.nb_unify_run(Resume::Compare(depth, x, y), base);
+        self.ctx.nb.in_conv -= 1;
+        r
     }
 
     /// Run the comparison machine from `state` until the frames above `base`

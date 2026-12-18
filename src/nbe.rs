@@ -217,6 +217,9 @@ pub(crate) struct Vals<'t> {
     /// The yielder of the running attempt at a top-level conversion, or null
     /// outside such an attempt.
     pub(crate) race_yield: *const crate::nbe_conv::RaceYielder,
+    /// The runs of the comparison machine in progress: 1 inside a top-level
+    /// conversion, and one more for each conversion or comparison that a
+    /// running comparison starts and waits for.
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
