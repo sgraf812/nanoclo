@@ -377,7 +377,8 @@ impl<'t> Vals<'t> {
     }
 
     /// The eliminations of a spine, outermost last.
-    pub(crate) fn spine_to_vec(&self, mut s: SpineId) -> Vec<Elim<'t>> {
+    pub(crate) fn spine_to_vec(&mut self, mut s: SpineId) -> Vec<Elim<'t>> {
+        self.tick(self.spine_len(s) as u64);
         let mut out = Vec::with_capacity(self.spine_len(s) as usize);
         while self.spines[s as usize].len != 0 {
             let node = &self.spines[s as usize];
@@ -390,7 +391,8 @@ impl<'t> Vals<'t> {
 
     /// The arguments of a spine of applications, or `None` if a projection
     /// stands anywhere in it.
-    pub(crate) fn spine_args(&self, mut s: SpineId) -> Option<Vec<ValId>> {
+    pub(crate) fn spine_args(&mut self, mut s: SpineId) -> Option<Vec<ValId>> {
+        self.tick(self.spine_len(s) as u64);
         let mut out = Vec::with_capacity(self.spine_len(s) as usize);
         while self.spines[s as usize].len != 0 {
             let node = &self.spines[s as usize];
@@ -405,9 +407,10 @@ impl<'t> Vals<'t> {
     }
 
     /// The `i`th elimination counting from the innermost application.
-    pub(crate) fn spine_get(&self, s: SpineId, i: usize) -> Option<Elim<'t>> {
+    pub(crate) fn spine_get(&mut self, s: SpineId, i: usize) -> Option<Elim<'t>> {
         let len = self.spine_len(s) as usize;
         let mut steps = len.checked_sub(i + 1)?;
+        self.tick(steps as u64);
         let mut cur = s;
         loop {
             let node = &self.spines[cur as usize];
@@ -425,7 +428,8 @@ impl<'t> Vals<'t> {
     // ---- interned constructors ----
 
     /// Charge `n` steps to the running attempt at a top-level conversion.
-    /// Every constructor below charges one, so a step is a bounded amount of
+    /// Every allocation in an interning table charges one step, and every
+    /// walk charges one per node it visits, so a step is a bounded amount of
     /// work. A charge larger than what is left of the slice suspends the
     /// attempt as often as it takes to pay it in full.
     #[inline]

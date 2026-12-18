@@ -132,6 +132,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
                 self.imax(l_prime, r_prime)
             }
             Param(..) => {
+                self.nb.tick(self.read_levels(ks).len() as u64);
                 let (ks, vs) = (self.read_levels(ks), self.read_levels(vs));
                 for (k, v) in ks.iter().copied().zip(vs.iter().copied()) {
                     if level == k {
@@ -183,6 +184,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
 
     // The more positive it is, the more have been applied to the right side compared to the left side.
     fn leq_core(&mut self, l_in: LevelPtr<'t>, r_in: LevelPtr<'t>, diff: isize) -> bool {
+        self.nb.tick(1);
         match self.read_level_pair(l_in, r_in) {
             (Zero, _) if diff >= 0 => true,
             (_, Zero) if diff < 0 => false,
@@ -268,6 +270,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
         if xs.len() != ys.len() {
             return false
         }
+        self.nb.tick(xs.len() as u64);
         xs.iter().copied().zip(ys.iter().copied()).all(|(x, y)| self.eq_antisymm(x, y))
     }
 

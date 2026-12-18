@@ -475,6 +475,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// already stored, forego the allocation and return a pointer to the previously inserted
     /// element. Checks the longer-lived storage first.
     pub fn alloc_name(&mut self, n: Name<'t>) -> NamePtr<'t> {
+        self.nb.tick(1);
         if let Some(idx) = self.export_file.dag.names.get_index_of(&n) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else {
@@ -486,6 +487,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// already stored, forego the allocation and return a pointer to the previously inserted
     /// element. Checks the longer-lived storage first.
     pub fn alloc_level(&mut self, l: Level<'t>) -> LevelPtr<'t> {
+        self.nb.tick(1);
         if let Some(idx) = self.export_file.dag.levels.get_index_of(&l) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else {
@@ -499,6 +501,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// references an item in this context's dag, since entries of the export file's dag
     /// only reference other entries of the export file's dag.
     pub fn alloc_expr(&mut self, e: Expr<'t>) -> ExprPtr<'t> {
+        self.nb.tick(1);
         fn is_tc<A>(p: Ptr<A>) -> bool { p.dag_marker() == DagMarker::TcCtx }
         let cannot_be_in_export = match &e {
             Expr::StringLit { ptr, .. } => is_tc(*ptr),
@@ -528,6 +531,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// already stored, forego the allocation and return a pointer to the previously inserted
     /// element. Checks the longer-lived storage first.
     pub(crate) fn alloc_string(&mut self, s: CowStr<'t>) -> StringPtr<'t> {
+        self.nb.tick(1);
         if let Some(idx) = self.export_file.dag.strings.get_index_of(&s) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else {
@@ -541,6 +545,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     ///
     /// Used for Nat literals.
     pub(crate) fn alloc_bignum(&mut self, n: BigUint) -> Option<BigUintPtr<'t>> {
+        self.nb.tick(1);
         if let Some(idx) = self.export_file.dag.bignums.as_ref()?.get_index_of(&n) {
             Some(Ptr::from(DagMarker::ExportFile, idx))
         } else {
@@ -552,6 +557,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// If the sequence was already stored, return a pointer to the previously inserted sequence.
     /// Checks the longer-lived storage first.
     pub fn alloc_levels(&mut self, ls: Arc<[LevelPtr<'t>]>) -> LevelsPtr<'t> {
+        self.nb.tick(1);
         if let Some(idx) = self.export_file.dag.uparams.get_index_of(&ls) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else {
@@ -562,6 +568,7 @@ impl<'t, 'p: 't> TcCtx<'t, 'p> {
     /// Store a sequence of `Level` items, but check whether the sequence has previously been allocated
     /// first, by probing with a slice.
     pub fn alloc_levels_slice(&mut self, ls: &[LevelPtr<'t>]) -> LevelsPtr<'t> {
+        self.nb.tick(1);
         if let Some(idx) = self.export_file.dag.uparams.get_index_of(ls) {
             Ptr::from(DagMarker::ExportFile, idx)
         } else if let Some(idx) = self.dag.uparams.get_index_of(ls) {
