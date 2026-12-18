@@ -98,30 +98,37 @@ pub(crate) enum Value<'t> {
     Thunk { env: VEnvId, expr: ExprPtr<'t>, forced: Option<ValId> },
 }
 
-/// A pair whose answer is the answer of the pair compared after it, unless
-/// its own fallback succeeds; see `nb_unify_from`.
+/// A frame of the comparison machine; see `nb_unify_run`.
 #[derive(Clone, Copy)]
-pub(crate) struct UnifyFrame {
-    pub(crate) x: ValId,
-    pub(crate) y: ValId,
-    pub(crate) depth: u32,
-    pub(crate) key: Option<(ValId, ValId)>,
-    pub(crate) neg: bool,
-    pub(crate) reset: bool,
-    /// The pair after this one holds the arguments of two applications of
-    /// one constant, and unfolding the constant comes before the fallback.
-    pub(crate) args: bool,
+pub(crate) enum UnifyFrame {
+    /// A pair whose answer is the answer of the pairs compared after it,
+    /// unless `alt` or its fallback decides yes.
+    Pair {
+        x: ValId,
+        y: ValId,
+        depth: u32,
+        key: Option<(ValId, ValId)>,
+        neg: bool,
+        alt: crate::nbe_conv::Alt,
+    },
+    /// A pair compared once the pairs before it answered yes.
+    Next { depth: u32, x: ValId, y: ValId },
+}
+
+/// Where the comparison machine stands: at a pair to compare, or with an
+/// answer for the innermost frame.
+#[derive(Clone, Copy)]
+pub(crate) enum Resume {
+    Compare(u32, ValId, ValId),
+    Answer(bool),
 }
 
 /// How a conversion treats two applications of one constant.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ConvMode {
-    /// Compare the arguments under a grant that doubles with each probe that
-    /// exhausts it, then unfold.
-    Probe,
     /// Unfold.
     Unfold,
-    /// Compare the arguments without a grant, then unfold.
+    /// Compare the arguments, then unfold.
     Args,
 }
 
@@ -187,36 +194,20 @@ pub(crate) struct Vals<'t> {
     // ---- conversion results ----
     pub(crate) conv_pos: FxHashSet<(ValId, ValId)>,
     pub(crate) conv_neg: FxHashSet<(ValId, ValId)>,
-    /// Failures recorded while comparing the arguments of two applications of
-    /// the same constant. That comparison is a guess that may fail while the
-    /// terms are still equal, so its failures are dropped when the guess is.
-    pub(crate) conv_neg_probe: FxHashSet<(ValId, ValId)>,
-    /// Spine pairs whose speculative comparison settled false or exhausted
-    /// its budget. A pair in this set goes straight to the unfolding route,
-    /// so a mistaken bet pays its budget once.
-    pub(crate) probe_fail: FxHashSet<(SpineId, SpineId)>,
-    pub(crate) probe_depth: u32,
-    /// Conversion steps the running speculation may still spend; one budget
-    /// covers a comparison and everything it nests.
-    pub(crate) probe_fuel: u64,
-    /// Fuel granted to the next probe of an abort's own continuation: an
-    /// aborted probe hands its doubled grant one step down the unfold
-    /// chain, and the grant returns to the base once the chain resolves.
-    pub(crate) probe_escalate: u64,
-    /// The largest grant that a probe in the running top-level conversion
-    /// succeeded with; every later probe in it starts at least here.
-    pub(crate) probe_floor: u64,
     /// The strategy of the running attempt at a top-level conversion.
     pub(crate) conv_mode: ConvMode,
-    /// Steps the running attempt at a top-level conversion may still take,
-    /// inside probes and outside, or `None` outside such an attempt.
+    /// Steps the running attempt at a top-level conversion may still take in
+    /// its slice, or `None` outside such an attempt.
     pub(crate) race_fuel: Option<u64>,
-    /// The pairs a comparison passed and whose answers wait for the pair
-    /// it compares now.
+    /// The frames of the running comparisons.
     pub(crate) unify_stack: Vec<UnifyFrame>,
-    /// The pair the root comparison of a race attempt reached, with its depth
-    /// and the height of `unify_stack` below it.
-    pub(crate) race_frontier: Option<(u32, ValId, ValId, usize)>,
+    /// The yielder of the running attempt at a top-level conversion, or null
+    /// outside such an attempt.
+    pub(crate) race_yield: *const crate::nbe_conv::RaceYielder,
+    /// Steps charged so far, and the part of them already credited to the
+    /// race credit of `nb_conv`.
+    pub(crate) ticks: u64,
+    pub(crate) ticks_credited: u64,
     pub(crate) in_conv: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
@@ -273,16 +264,12 @@ impl<'t> Vals<'t> {
             local_cache: new_fx_hash_map(),
             conv_pos: new_fx_hash_set(),
             conv_neg: new_fx_hash_set(),
-            conv_neg_probe: new_fx_hash_set(),
-            probe_fail: new_fx_hash_set(),
-            probe_depth: 0,
-            probe_fuel: 0,
-            probe_escalate: 0,
-            probe_floor: 0,
-            conv_mode: ConvMode::Probe,
+            conv_mode: ConvMode::Args,
             race_fuel: None,
             unify_stack: Vec::new(),
-            race_frontier: None,
+            race_yield: std::ptr::null(),
+            ticks: 0,
+            ticks_credited: 0,
             in_conv: 0,
             fuse: false,
             wrap_count: 0,
@@ -339,16 +326,9 @@ impl<'t> Vals<'t> {
         rm(&mut self.local_cache);
         rs(&mut self.conv_pos);
         rs(&mut self.conv_neg);
-        rs(&mut self.conv_neg_probe);
-        rs(&mut self.probe_fail);
-        self.probe_depth = 0;
-        self.probe_fuel = 0;
-        self.probe_escalate = 0;
-        self.probe_floor = 0;
-        self.conv_mode = ConvMode::Probe;
+        self.conv_mode = ConvMode::Args;
         self.race_fuel = None;
         self.unify_stack.clear();
-        self.race_frontier = None;
         self.wrap_count = 0;
     }
 

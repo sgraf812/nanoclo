@@ -8,21 +8,13 @@ use crate::util::{
 };
 use std::error::Error;
 
-/// Steps a fresh speculative comparison may spend, counting everything it
-/// nests: conversion, beta, delta and iota steps, and literal arithmetic in
-/// proportion to the size of its operands. An aborted probe doubles the grant for the probe
-/// its unfolding launches next, so a comparison that keeps meeting the same
-/// guess reaches the budget it needs geometrically. A probe that succeeds
-/// raises every later grant of the same conversion to its own, so the
-/// siblings of a deep success start where it ended; `args-before-unfold`
-/// sizes the base, `discarded-argument` pays it once per wrong guess.
-pub(crate) const SPEC_BUDGET: u64 = 4096;
+/// The steps of one turn of an attempt at a top-level conversion; see
+/// `nb_conv`.
+pub(crate) const RACE_SLICE: u64 = 1024;
 
-/// The fuel of the first cycle of attempts at a top-level conversion. The
-/// fuel doubles with each cycle, so a conversion costs at most a constant
-/// factor more than the cheapest strategy of `RACE_MODES` alone, plus a
-/// constant factor of `RACE_FUEL`.
-pub(crate) const RACE_FUEL: u64 = 1 << 16;
+/// The stack of an attempt at a top-level conversion. Only the pages it
+/// touches are committed.
+pub(crate) const RACE_STACK: usize = 8 << 30;
 
 
 use Expr::*;

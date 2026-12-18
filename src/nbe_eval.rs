@@ -375,7 +375,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// Weak head normal form: unfold constants and fire recursors until the
     /// head is stuck.
     pub(crate) fn nb_whnf(&mut self, depth: u32, v: ValId) -> ValId {
-        stacker::maybe_grow(256 * 1024, 16 * 1024 * 1024, || {
+        // An attempt at a top-level conversion runs on a stack of its own,
+        // whose size `stacker` cannot see.
+        if !self.ctx.nb.race_yield.is_null() {
+            return self.nb_whnf_go(depth, v);
+        }
+        stacker::maybe_grow(256 * 1024, 16 * 1024 * 1024, || self.nb_whnf_go(depth, v))
+    }
+
+    fn nb_whnf_go(&mut self, depth: u32, v: ValId) -> ValId {
+        {
             let mut cur = v;
             loop {
                 cur = self.nb_force(depth, cur);
@@ -398,7 +407,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     _ => return cur,
                 }
             }
-        })
+        }
     }
 
     /// Unfold a folded constant application by evaluating the definition's
@@ -411,8 +420,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// Unfold even a `Nat` primitive that would rather stay folded. Used
     /// where conversion has nothing else left to try.
     pub(crate) fn nb_unfold_demand(&mut self, depth: u32, v: ValId) -> ValId {
-        let force = self.ctx.nb.probe_depth == 0;
-        self.nb_unfold_go(depth, v, force)
+        self.nb_unfold_go(depth, v, true)
     }
 
     fn nb_unfold_go(&mut self, depth: u32, v: ValId, force: bool) -> ValId {
@@ -790,7 +798,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             new_ctor = self.nb_apply(depth, new_ctor, a);
         }
         let new_ty = self.nb_type(depth, new_ctor);
-        if !self.nb_conv_unbudgeted(depth, major_ty, new_ty) {
+        if !self.nb_conv(depth, major_ty, new_ty) {
             return None;
         }
         Some(new_ctor)
