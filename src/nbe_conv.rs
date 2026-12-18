@@ -137,16 +137,20 @@ struct MixedNode<'t> {
     job: Job,
 }
 
-fn race_attempt(stacks: &mut Vec<DefaultStack>) -> RaceAttempt {
-    let stack = stacks.pop().unwrap_or_else(|| DefaultStack::new(RACE_STACK).expect("race stack"));
-    Coroutine::with_stack(stack, |yielder: &RaceYielder, mut job: Job| loop {
+/// A coroutine that runs jobs, or `None` when no stack can be mapped.
+fn race_attempt(stacks: &mut Vec<DefaultStack>) -> Option<RaceAttempt> {
+    let stack = match stacks.pop() {
+        Some(stack) => stack,
+        None => DefaultStack::new(RACE_STACK).ok()?,
+    };
+    Some(Coroutine::with_stack(stack, |yielder: &RaceYielder, mut job: Job| loop {
         let (this, run, depth, x, y) = job;
         // SAFETY: the attempts and `nb_conv` take turns on one thread, and
         // `nb_conv` touches the checker only while every attempt is
         // suspended.
         let r = unsafe { run(this, yielder as *const RaceYielder as *const (), depth, x, y) };
         job = yielder.suspend(Turn::Answer(r));
-    })
+    }))
 }
 
 /// The per-attempt state that `nb_conv` swaps in when it resumes an attempt.
@@ -238,7 +242,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 if gave_up[k] || !active[k] {
                     continue;
                 }
-                let co = attempts[k].get_or_insert_with(|| race_attempt(stacks));
+                let co = attempts[k].get_or_insert_with(|| race_attempt(stacks).expect("race stack"));
                 let nb = &mut self.ctx.nb;
                 nb.conv_mode = modes[k];
                 let fuel = match k {
@@ -410,7 +414,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 continue;
             }
             let mut id = 0;
+            let mut walked = 1;
             while let Some((a, u)) = nodes[id].wait {
+                walked += 1;
                 let n = &mut nodes[id];
                 id = if n.args_failed {
                     u
@@ -419,14 +425,25 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     if n.toggle { a } else { u }
                 };
             }
-            let mut co = MIXED_THREADS.with(|m| {
+            let co = MIXED_THREADS.with(|m| {
                 let (slots, idle, stacks) = &mut *m.borrow_mut();
                 if slots.len() <= id {
                     slots.resize_with(id + 1, || None);
                 }
-                slots[id].take().or_else(|| idle.pop()).unwrap_or_else(|| race_attempt(stacks))
+                slots[id].take().or_else(|| idle.pop()).or_else(|| race_attempt(stacks))
             });
-            let fuel = outer_fuel.min(MIXED_SLICE);
+            let Some(mut co) = co else {
+                return self.nb_mixed_give_up(outer, outer_fuel);
+            };
+            // The walk to thread `id` costs one step per thread on the way,
+            // and the turn of thread `id` takes at least as many steps.
+            let walk = walked.min(outer_fuel);
+            outer_fuel -= walk;
+            if outer_fuel == 0 {
+                MIXED_THREADS.with(|m| m.borrow_mut().0[id] = Some(co));
+                continue;
+            }
+            let fuel = outer_fuel.min(MIXED_SLICE.max(walk));
             let nb = &mut self.ctx.nb;
             nb.race_fuel = fuel;
             nb.conv_mode = ConvMode::Mixed;
@@ -487,16 +504,20 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     }
                 },
                 CoroutineResult::Yield(Turn::GiveUp) => {
-                    self.ctx.nb.race_fuel = outer_fuel;
-                    // SAFETY: `outer` is the yielder of this attempt.
-                    unsafe { (*outer).suspend(Turn::GiveUp) };
-                    unreachable!("an attempt that gave up is never resumed");
+                    return self.nb_mixed_give_up(outer, outer_fuel);
                 }
                 CoroutineResult::Yield(Turn::Fork) | CoroutineResult::Return(()) => {
                     unreachable!()
                 }
             }
         }
+    }
+
+    fn nb_mixed_give_up(&mut self, outer: *const RaceYielder, fuel: u64) -> bool {
+        self.ctx.nb.race_fuel = fuel;
+        // SAFETY: `outer` is the yielder of this attempt.
+        unsafe { (*outer).suspend(Turn::GiveUp) };
+        unreachable!("an attempt that gave up is never resumed");
     }
 
     /// Abandon thread `id` and every thread it waits for.
