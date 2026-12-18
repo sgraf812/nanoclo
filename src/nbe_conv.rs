@@ -126,11 +126,12 @@ fn mixed_discard_all() {
 
 /// A thread of `ConvMode::Mixed`: the pair it answers for its parent, as
 /// `(parent, whether it compares arguments)`, the two threads it waits for,
-/// and its state while another thread runs.
+/// which of them answered no, as whether it compares arguments, and its
+/// state while another thread runs.
 struct MixedNode<'t> {
     parent: Option<(usize, bool)>,
     wait: Option<(usize, usize)>,
-    args_failed: bool,
+    failed: Option<bool>,
     toggle: bool,
     resume: Option<bool>,
     state: Attempt<'t>,
@@ -289,6 +290,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let used = fuel - nb.race_fuel;
                 used_by[k] += used;
                 match res {
+                    // Unfolding first can miss an equality that comparing
+                    // the arguments finds, so only its yes answers.
+                    CoroutineResult::Yield(Turn::Answer(false)) if k == 1 => gave_up[k] = true,
                     CoroutineResult::Yield(Turn::Answer(r)) => break 'race (k, r),
                     CoroutineResult::Yield(Turn::Slice) => self.ctx.rp.ctrs[26] += 1,
                     CoroutineResult::Yield(Turn::GiveUp) => {
@@ -369,8 +373,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// root. A thread that meets two applications of one constant waits
     /// while two new threads answer for the pair, one comparing the
     /// arguments and one unfolding; each gets half of the turns that reach
-    /// the waiting thread. Yes from either answers the pair, as does no from
-    /// the unfolding thread, and the other thread is abandoned.
+    /// the waiting thread. Yes from either answers the pair, and the other
+    /// thread is abandoned; no answers the pair once both said no.
     unsafe fn nb_conv_mixed(this: usize, yielder: *const (), depth: u32, x: ValId, y: ValId) -> bool {
         let tc = unsafe { &mut *(this as *mut Self) };
         let outer = yielder as *const RaceYielder;
@@ -401,7 +405,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut nodes = vec![MixedNode {
             parent: None,
             wait: None,
-            args_failed: false,
+            failed: None,
             toggle: false,
             resume: None,
             state: root,
@@ -423,11 +427,13 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             while let Some((a, u)) = nodes[id].wait {
                 walked += 1;
                 let n = &mut nodes[id];
-                id = if n.args_failed {
-                    u
-                } else {
-                    n.toggle = !n.toggle;
-                    if n.toggle { a } else { u }
+                id = match n.failed {
+                    Some(true) => u,
+                    Some(false) => a,
+                    None => {
+                        n.toggle = !n.toggle;
+                        if n.toggle { a } else { u }
+                    }
                 };
             }
             let co = MIXED_THREADS.with(|m| {
@@ -475,7 +481,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     let child = |parent, job| MixedNode {
                         parent: Some(parent),
                         wait: None,
-                        args_failed: false,
+                        failed: None,
                         toggle: false,
                         resume: None,
                         state: Attempt {
@@ -503,12 +509,14 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         self.ctx.nb.wrap_count = wraps;
                         return r;
                     }
-                    Some((p, true)) if !r => nodes[p].args_failed = true,
+                    Some((p, args)) if !r && nodes[p].failed != Some(!args) => {
+                        nodes[p].failed = Some(args);
+                    }
                     Some((p, _)) => {
                         let (a, u) = nodes[p].wait.take().expect("a parent waits");
                         Self::nb_mixed_abandon(&mut nodes, a);
                         Self::nb_mixed_abandon(&mut nodes, u);
-                        nodes[p].args_failed = false;
+                        nodes[p].failed = None;
                         nodes[p].resume = Some(r);
                     }
                 },
@@ -754,7 +762,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         };
         if r {
             self.ctx.nb.conv_pos.insert(key);
-        } else if neg {
+        } else if neg && self.ctx.nb.conv_mode != ConvMode::Unfold {
             self.ctx.nb.conv_neg.insert(key);
         }
     }
