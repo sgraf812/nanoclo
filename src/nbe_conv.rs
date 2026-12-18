@@ -11,6 +11,7 @@
 //! `unify_stack`, so a chain of comparisons that each leave one pair to
 //! decide runs in a loop.
 
+use crate::util::{ExprPtr, FxHashMap};
 use crate::nbe::{ConvMode, Resume, UnifyFrame};
 use crate::tc::{RACE_SLICE, RACE_SLICE_FIRST, RACE_STACK};
 use corosensei::stack::DefaultStack;
@@ -114,13 +115,35 @@ fn race_attempt(stacks: &mut Vec<DefaultStack>) -> RaceAttempt {
 }
 
 /// The per-attempt state that `nb_conv` swaps in when it resumes an attempt.
-struct Attempt {
+/// The state of the checker that belongs to one attempt: the comparisons
+/// it runs, the binders it opened and the caches of one call of
+/// instantiation or abstraction. A turn swaps it in and out, so an attempt
+/// that suspends inside such a call finds its own state when it resumes.
+struct Attempt<'t> {
     unify_stack: Vec<UnifyFrame>,
     in_conv: u32,
     wrap_count: u64,
+    dbj_level_counter: u32,
+    eager_mode: bool,
+    inst_cache: FxHashMap<(ExprPtr<'t>, u16), ExprPtr<'t>>,
+    abstr_cache: FxHashMap<(ExprPtr<'t>, u16), ExprPtr<'t>>,
+    abstr_cache_levels: FxHashMap<(ExprPtr<'t>, u32, u32), ExprPtr<'t>>,
 }
 
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
+    fn swap_attempt(&mut self, a: &mut Attempt<'t>) {
+        use std::mem::swap;
+        let ctx = &mut *self.ctx;
+        swap(&mut ctx.nb.unify_stack, &mut a.unify_stack);
+        swap(&mut ctx.nb.in_conv, &mut a.in_conv);
+        swap(&mut ctx.nb.wrap_count, &mut a.wrap_count);
+        swap(&mut ctx.dbj_level_counter, &mut a.dbj_level_counter);
+        swap(&mut ctx.eager_mode, &mut a.eager_mode);
+        swap(&mut ctx.expr_cache.inst_cache, &mut a.inst_cache);
+        swap(&mut ctx.expr_cache.abstr_cache, &mut a.abstr_cache);
+        swap(&mut ctx.expr_cache.abstr_cache_levels, &mut a.abstr_cache_levels);
+    }
+
     /// A top-level conversion alternates an attempt that compares the
     /// arguments of two applications of one constant before unfolding it
     /// (`ConvMode::Args`) with one that unfolds at once (`ConvMode::Unfold`),
@@ -154,8 +177,17 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut guard = unsafe { &*cell }.borrow_mut();
         let (attempts, stacks) = &mut *guard;
         let modes = [ConvMode::Args, ConvMode::Unfold];
-        let wrap_count = self.ctx.nb.wrap_count;
-        let mut states = [0, 1].map(|_| Attempt { unify_stack: Vec::new(), in_conv: 1, wrap_count });
+        let ctx = &self.ctx;
+        let mut states = [0, 1].map(|_| Attempt {
+            unify_stack: Vec::new(),
+            in_conv: 1,
+            wrap_count: ctx.nb.wrap_count,
+            dbj_level_counter: ctx.dbj_level_counter,
+            eager_mode: ctx.eager_mode,
+            inst_cache: Default::default(),
+            abstr_cache: Default::default(),
+            abstr_cache_levels: Default::default(),
+        });
         let mut started = [false; 2];
         let mut gave_up = [false; 2];
         let mut used_by = [0u64; 2];
@@ -171,19 +203,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 nb.conv_mode = modes[k];
                 let fuel = if !started[0] { slice + RACE_CREDIT.get() } else { slice };
                 nb.race_fuel = fuel;
-                std::mem::swap(&mut nb.unify_stack, &mut states[k].unify_stack);
-                nb.in_conv = states[k].in_conv;
-                nb.wrap_count = states[k].wrap_count;
+                self.swap_attempt(&mut states[k]);
                 let first = !started[k];
                 started[k] = true;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(job)));
-                let nb = &mut self.ctx.nb;
                 // An attempt that panics, such as a fused declaration asking
                 // for a retry, ends the race: the other attempt is dropped
                 // in the middle of its job and the panic goes on.
                 let res = match res {
                     Ok(res) => res,
                     Err(payload) => {
+                        self.swap_attempt(&mut states[k]);
+                        let nb = &mut self.ctx.nb;
                         nb.race_yield = std::ptr::null();
                         nb.race_fuel = u64::MAX;
                         nb.in_conv = 0;
@@ -198,9 +229,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         std::panic::resume_unwind(payload);
                     }
                 };
-                std::mem::swap(&mut nb.unify_stack, &mut states[k].unify_stack);
-                states[k].in_conv = nb.in_conv;
-                states[k].wrap_count = nb.wrap_count;
+                self.swap_attempt(&mut states[k]);
+                let nb = &mut self.ctx.nb;
                 nb.race_yield = std::ptr::null();
                 let used = fuel - nb.race_fuel;
                 used_by[k] += used;
@@ -678,9 +708,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             let ny = &self.ctx.nb.spines[sy as usize];
             let (ex, ey) = (nx.elim, ny.elim);
             (sx, sy) = (nx.parent, ny.parent);
+            self.nb_tick();
             match (ex, ey) {
                 (Elim::App(a), Elim::App(b)) => {
-                    self.nb_tick();
                     self.ctx.nb.unify_stack.push(UnifyFrame::Next { depth, x: a, y: b });
                 }
                 (

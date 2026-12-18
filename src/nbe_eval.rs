@@ -1047,6 +1047,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         loop {
             match self.ctx.nb.get(cur) {
                 Value::NatLit { ptr } => {
+                    let n = self.ctx.read_bignum(ptr)?;
+                    self.nb_tick_n(n.bits() / 64 + 1);
                     return self.ctx.read_bignum(ptr).cloned().map(|n| n + succs);
                 }
                 Value::Rigid { head: RigidHead::Const(ConstKind::Ctor, name, _), spine } => {
