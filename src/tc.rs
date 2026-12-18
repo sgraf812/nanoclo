@@ -8,8 +8,9 @@ use crate::util::{
 };
 use std::error::Error;
 
-/// The steps of one turn of an attempt at a top-level conversion; see
-/// `nb_conv`.
+/// The steps of a turn of an attempt at a top-level conversion in its first
+/// round, and the most steps of any turn; see `nb_conv`.
+pub(crate) const RACE_SLICE_FIRST: u64 = 8;
 pub(crate) const RACE_SLICE: u64 = 1024;
 
 /// The stack of an attempt at a top-level conversion. Only the pages it

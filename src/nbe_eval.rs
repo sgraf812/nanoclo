@@ -256,6 +256,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         let a = self.nb_force(depth, a);
                         if let Value::NatLit { ptr } = self.ctx.nb.get(a) {
                             if let Some(n) = self.ctx.read_bignum(ptr).cloned() {
+                                self.nb_tick_n(n.bits() / 64 + 1);
                                 if let Some(p) = self.ctx.alloc_bignum(n + 1u8) {
                                     return self.ctx.nb.mk_nat(p);
                                 }
@@ -449,7 +450,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if !self.ctx.nb.fuse && self.is_recursion_wrapper(name) {
             self.ctx.nb.wrap_count += 1;
             if self.ctx.nb.wrap_count > crate::fuse::FUSE_GATE {
-                std::panic::panic_any(crate::fuse::FuseRetry);
+                self.nb_give_up();
             }
         }
         let Some(head) = self.nb_unfold_const(name, levels) else {
@@ -681,6 +682,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         levels: LevelsPtr<'t>,
     ) -> ValId {
         let n = self.ctx.read_bignum(n_ptr).expect("nb_nat_rec: literal").clone();
+        self.nb_tick_n(n.bits() / 64 + 1);
         let nparams = usize::from(rec.num_params);
         let nmotives = usize::from(rec.num_motives);
         let major_idx = rec.major_idx();
@@ -721,6 +723,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         let _ = depth;
         let nv = self.ctx.read_bignum(n)?.clone();
+        self.nb_tick_n(nv.bits() / 64 + 1);
         let levels = self.ctx.alloc_levels_slice(&[]);
         if nv.is_zero() {
             let zero = self.ctx.export_file.name_cache.nat_zero?;

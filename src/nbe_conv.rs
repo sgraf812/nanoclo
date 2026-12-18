@@ -12,7 +12,7 @@
 //! decide runs in a loop.
 
 use crate::nbe::{ConvMode, Resume, UnifyFrame};
-use crate::tc::{RACE_SLICE, RACE_STACK};
+use crate::tc::{RACE_SLICE, RACE_SLICE_FIRST, RACE_STACK};
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use crate::env::{Declar, ReducibilityHint};
@@ -76,10 +76,17 @@ impl Step {
 /// function that runs the attempt on it, and the pair to compare.
 type Job = (usize, unsafe fn(usize, *const (), u32, ValId, ValId) -> bool, u32, ValId, ValId);
 
-/// Each attempt answers a job with `Some`, and yields `None` when its slice
-/// runs out.
-pub(crate) type RaceYielder = Yielder<Job, Option<bool>>;
-type RaceAttempt = Coroutine<Job, Option<bool>, (), DefaultStack>;
+/// How a turn of an attempt ends.
+pub(crate) enum Turn {
+    /// The slice ran out.
+    Slice,
+    Answer(bool),
+    /// The attempt crossed `FUSE_GATE`.
+    GiveUp,
+}
+
+pub(crate) type RaceYielder = Yielder<Job, Turn>;
+type RaceAttempt = Coroutine<Job, Turn, (), DefaultStack>;
 
 type RaceAttempts = std::cell::RefCell<([Option<RaceAttempt>; 2], Vec<DefaultStack>)>;
 
@@ -102,7 +109,7 @@ fn race_attempt(stacks: &mut Vec<DefaultStack>) -> RaceAttempt {
         // `nb_conv` touches the checker only while every attempt is
         // suspended.
         let r = unsafe { run(this, yielder as *const RaceYielder as *const (), depth, x, y) };
-        job = yielder.suspend(Some(r));
+        job = yielder.suspend(Turn::Answer(r));
     })
 }
 
@@ -110,6 +117,7 @@ fn race_attempt(stacks: &mut Vec<DefaultStack>) -> RaceAttempt {
 struct Attempt {
     unify_stack: Vec<UnifyFrame>,
     in_conv: u32,
+    wrap_count: u64,
 }
 
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
@@ -117,13 +125,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// arguments of two applications of one constant before unfolding it
     /// (`ConvMode::Args`) with one that unfolds at once (`ConvMode::Unfold`),
     /// and returns the answer of the first to finish. Each attempt runs on a
-    /// stack of its own and suspends after every `RACE_SLICE` steps. The
+    /// stack of its own and suspends after every turn, of `RACE_SLICE_FIRST`
+    /// steps in the first round, doubling each round up to `RACE_SLICE`. The
     /// first turn of `Args` runs `RACE_CREDIT` steps longer. The credit earns
     /// 1/4 of every step the checker takes outside the attempts that lose,
-    /// and pays for the steps of every such turn beyond its slice. With `W`
-    /// the steps of a check that picks the cheaper strategy for every
-    /// conversion, the check takes at most `2W + W/4` steps plus a slice for
-    /// each conversion.
+    /// and pays for the steps of that first turn beyond its slice when
+    /// `Unfold` wins. With `W` the steps of a check that picks the cheaper
+    /// strategy for every conversion, the check takes at most `2W + W/4`
+    /// steps plus a few for each conversion. The first answer wins, an
+    /// attempt that gives up leaves the race, and the conversion gives up when
+    /// every attempt does.
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         if self.ctx.nb.in_conv > 0 {
             self.ctx.nb.in_conv += 1;
@@ -144,18 +155,26 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut guard = unsafe { &*cell }.borrow_mut();
         let (attempts, stacks) = &mut *guard;
         let modes = [ConvMode::Args, ConvMode::Unfold];
-        let mut states = [Attempt { unify_stack: Vec::new(), in_conv: 1 }, Attempt { unify_stack: Vec::new(), in_conv: 1 }];
+        let wrap_count = self.ctx.nb.wrap_count;
+        let mut states = [0, 1].map(|_| Attempt { unify_stack: Vec::new(), in_conv: 1, wrap_count });
         let mut started = [false; 2];
+        let mut gave_up = [false; 2];
         let mut used_by = [0u64; 2];
+        let mut slice = RACE_SLICE_FIRST;
+        let mut head_start = 0;
         let winner = 'race: loop {
             for k in 0..2 {
+                if gave_up[k] {
+                    continue;
+                }
                 let co = attempts[k].get_or_insert_with(|| race_attempt(stacks));
                 let nb = &mut self.ctx.nb;
                 nb.conv_mode = modes[k];
-                let fuel = if !started[0] { RACE_SLICE + RACE_CREDIT.get() } else { RACE_SLICE };
+                let fuel = if !started[0] { slice + RACE_CREDIT.get() } else { slice };
                 nb.race_fuel = Some(fuel);
                 std::mem::swap(&mut nb.unify_stack, &mut states[k].unify_stack);
                 nb.in_conv = states[k].in_conv;
+                nb.wrap_count = states[k].wrap_count;
                 let first = !started[k];
                 started[k] = true;
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(job)));
@@ -182,22 +201,40 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 };
                 std::mem::swap(&mut nb.unify_stack, &mut states[k].unify_stack);
                 states[k].in_conv = nb.in_conv;
+                states[k].wrap_count = nb.wrap_count;
                 nb.race_yield = std::ptr::null();
                 let used = fuel - nb.race_fuel.unwrap_or(0);
                 used_by[k] += used;
                 if first && k == 0 {
-                    RACE_CREDIT.set(RACE_CREDIT.get().saturating_sub(used.saturating_sub(RACE_SLICE)));
+                    head_start = used.saturating_sub(slice);
                 }
                 match res {
-                    CoroutineResult::Yield(Some(r)) => break 'race (k, r),
-                    CoroutineResult::Yield(None) => self.ctx.rp.ctrs[26] += 1,
+                    CoroutineResult::Yield(Turn::Answer(r)) => break 'race (k, r),
+                    CoroutineResult::Yield(Turn::Slice) => self.ctx.rp.ctrs[26] += 1,
+                    CoroutineResult::Yield(Turn::GiveUp) => gave_up[k] = true,
                     CoroutineResult::Return(()) => unreachable!(),
                 }
             }
+            // Every attempt gave up, so the conversion does: the declaration
+            // is checked again with fusion.
+            if gave_up == [true, true] {
+                let nb = &mut self.ctx.nb;
+                nb.race_fuel = None;
+                nb.in_conv = 0;
+                nb.conv_mode = ConvMode::Args;
+                nb.unify_stack.clear();
+                attempts[0] = None;
+                attempts[1] = None;
+                drop(guard);
+                std::panic::panic_any(crate::fuse::FuseRetry);
+            }
+            slice = (slice * 2).min(RACE_SLICE);
         };
         let nb = &mut self.ctx.nb;
+        nb.wrap_count = states[winner.0].wrap_count;
         let earned = nb.ticks - nb.ticks_credited - used_by[1 - winner.0];
-        RACE_CREDIT.set(RACE_CREDIT.get() + earned / 4);
+        let spent = if winner.0 == 1 { head_start } else { 0 };
+        RACE_CREDIT.set((RACE_CREDIT.get() + earned / 4).saturating_sub(spent));
         nb.ticks_credited = nb.ticks;
         nb.in_conv = 0;
         nb.race_fuel = None;
@@ -220,6 +257,18 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         tc.nb_unify(depth, x, y)
     }
 
+    /// Give up the running conversion: the declaration crossed `FUSE_GATE`.
+    /// Outside a race it is checked again with fusion.
+    pub(crate) fn nb_give_up(&mut self) {
+        let yielder = self.ctx.nb.race_yield;
+        if yielder.is_null() {
+            std::panic::panic_any(crate::fuse::FuseRetry);
+        }
+        // SAFETY: `race_yield` is the yielder of the running attempt.
+        unsafe { (*yielder).suspend(Turn::GiveUp) };
+        unreachable!("an attempt that gave up is never resumed");
+    }
+
     /// Charge one step of conversion or reduction to the running attempt.
     #[inline]
     pub(crate) fn nb_tick(&mut self) {
@@ -237,7 +286,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             if f < n {
                 let yielder = nb.race_yield;
                 // SAFETY: `race_yield` is the yielder of the running attempt.
-                unsafe { (*yielder).suspend(None) };
+                unsafe { (*yielder).suspend(Turn::Slice) };
                 self.ctx.nb.race_yield = yielder;
                 return;
             }
