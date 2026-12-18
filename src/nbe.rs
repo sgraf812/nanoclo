@@ -199,6 +199,12 @@ pub(crate) struct Vals<'t> {
     /// Steps the running attempt at a top-level conversion may still take in
     /// its slice, or `u64::MAX` outside such an attempt.
     pub(crate) race_fuel: u64,
+    /// Whether the running race still has one attempt only, which has not
+    /// yet met a pair where the strategies differ; see `nb_conv`.
+    pub(crate) race_shared: bool,
+    /// Where `ConvMode::Unfold` starts after the shared attempt meets such a
+    /// pair: the pair and the frames below it, or `None` to start over.
+    pub(crate) fork: Option<(u32, ValId, ValId, Vec<UnifyFrame>)>,
     /// The frames of the running comparisons.
     pub(crate) unify_stack: Vec<UnifyFrame>,
     /// The yielder of the running attempt at a top-level conversion, or null
@@ -262,6 +268,8 @@ impl<'t> Vals<'t> {
             conv_neg: new_fx_hash_set(),
             conv_mode: ConvMode::Args,
             race_fuel: u64::MAX,
+            race_shared: false,
+            fork: None,
             unify_stack: Vec::new(),
             race_yield: std::ptr::null(),
             in_conv: 0,

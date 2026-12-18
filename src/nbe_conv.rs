@@ -13,7 +13,7 @@
 
 use crate::util::{ExprPtr, FxHashMap};
 use crate::nbe::{ConvMode, Resume, UnifyFrame};
-use crate::tc::{RACE_SLICE, RACE_SLICE_FIRST, RACE_STACK};
+use crate::tc::{RACE_ARGS_SHARE, RACE_SLICE, RACE_SLICE_FIRST, RACE_STACK};
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use crate::env::{Declar, ReducibilityHint};
@@ -84,6 +84,8 @@ pub(crate) enum Turn {
     Answer(bool),
     /// The attempt crossed `FUSE_GATE`.
     GiveUp,
+    /// The shared attempt met a pair where the strategies differ.
+    Fork,
 }
 
 pub(crate) type RaceYielder = Yielder<Job, Turn>;
@@ -92,10 +94,6 @@ type RaceAttempt = Coroutine<Job, Turn, (), DefaultStack>;
 type RaceAttempts = std::cell::RefCell<([Option<RaceAttempt>; 2], Vec<DefaultStack>)>;
 
 thread_local! {
-    /// Steps the first turn of the next `ConvMode::Args` attempt may take
-    /// beyond its slice; see `nb_conv`. It carries over from one declaration
-    /// to the next.
-    static RACE_CREDIT: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     /// The two attempts, each waiting for its next job, and the stacks of
     /// attempts abandoned in the middle of a job.
     static RACE_ATTEMPTS: RaceAttempts =
@@ -148,15 +146,16 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     /// arguments of two applications of one constant before unfolding it
     /// (`ConvMode::Args`) with one that unfolds at once (`ConvMode::Unfold`),
     /// and returns the answer of the first to finish. Each attempt runs on a
-    /// stack of its own and suspends after every turn, of `RACE_SLICE_FIRST`
-    /// steps in the first round, doubling each round up to `RACE_SLICE`. The
-    /// first turn of `Args` runs `RACE_CREDIT` steps longer. The credit earns
-    /// 1/4 of the steps of every attempt that wins, and pays for the steps of that first turn beyond its slice when
-    /// `Unfold` wins. With `W` the steps of a check that picks the cheaper
-    /// strategy for every conversion, the check takes at most `2W + W/4`
-    /// steps plus a few for each conversion. The first answer wins, an
-    /// attempt that gives up leaves the race, and the conversion gives up when
-    /// every attempt does.
+    /// stack of its own and suspends after every turn. `Args` runs alone
+    /// until it meets the first pair where the two differ (`nb_fork`), and
+    /// `Unfold` starts there. A turn of `Unfold`
+    /// takes `RACE_SLICE_FIRST` steps in the first round, doubling each round
+    /// up to `RACE_SLICE`, and a turn of `Args` takes `RACE_ARGS_SHARE` times
+    /// as many. A conversion that `Args` answers in `W` steps then takes at
+    /// most `W + W / RACE_ARGS_SHARE` steps, and one that `Unfold` answers in
+    /// `W` steps at most `(RACE_ARGS_SHARE + 1) · W`, plus a slice in either
+    /// case. The first answer wins, an attempt that gives up leaves the race,
+    /// and the conversion gives up when every attempt does.
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         if self.ctx.nb.in_conv > 0 {
             self.ctx.nb.in_conv += 1;
@@ -188,24 +187,26 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             abstr_cache: Default::default(),
             abstr_cache_levels: Default::default(),
         });
+        let mut jobs = [job, job];
+        let mut active = [true, false];
+        self.ctx.nb.race_shared = true;
         let mut started = [false; 2];
         let mut gave_up = [false; 2];
         let mut used_by = [0u64; 2];
         let mut slice = RACE_SLICE_FIRST;
-        let mut head_start = 0;
         let winner = 'race: loop {
             for k in 0..2 {
-                if gave_up[k] {
+                if gave_up[k] || !active[k] {
                     continue;
                 }
                 let co = attempts[k].get_or_insert_with(|| race_attempt(stacks));
                 let nb = &mut self.ctx.nb;
                 nb.conv_mode = modes[k];
-                let fuel = if !started[0] { slice + RACE_CREDIT.get() } else { slice };
+                let fuel = if k == 0 { slice * RACE_ARGS_SHARE } else { slice };
                 nb.race_fuel = fuel;
                 self.swap_attempt(&mut states[k]);
-                let first = !started[k];
                 started[k] = true;
+                let job = jobs[k];
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| co.resume(job)));
                 // An attempt that panics, such as a fused declaration asking
                 // for a retry, ends the race: the other attempt is dropped
@@ -220,6 +221,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         nb.in_conv = 0;
                         nb.conv_mode = ConvMode::Args;
                         nb.unify_stack.clear();
+                        nb.race_shared = false;
+                        nb.fork = None;
                         for k in 0..2 {
                             if started[k] {
                                 attempts[k] = None;
@@ -234,13 +237,22 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 nb.race_yield = std::ptr::null();
                 let used = fuel - nb.race_fuel;
                 used_by[k] += used;
-                if first && k == 0 {
-                    head_start = used.saturating_sub(slice);
-                }
                 match res {
                     CoroutineResult::Yield(Turn::Answer(r)) => break 'race (k, r),
                     CoroutineResult::Yield(Turn::Slice) => self.ctx.rp.ctrs[26] += 1,
-                    CoroutineResult::Yield(Turn::GiveUp) => gave_up[k] = true,
+                    CoroutineResult::Yield(Turn::GiveUp) => {
+                        gave_up[k] = true;
+                        nb.race_shared = false;
+                        active[1] = true;
+                    }
+                    CoroutineResult::Yield(Turn::Fork) => {
+                        active[1] = true;
+                        if let Some((d, fx, fy, below)) = nb.fork.take() {
+                            states[1].unify_stack = below;
+                            states[1].wrap_count = states[0].wrap_count;
+                            jobs[1] = (job.0, Self::nb_conv_resume, d, fx, fy);
+                        }
+                    }
                     CoroutineResult::Return(()) => unreachable!(),
                 }
             }
@@ -252,6 +264,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 nb.in_conv = 0;
                 nb.conv_mode = ConvMode::Args;
                 nb.unify_stack.clear();
+                nb.race_shared = false;
+                nb.fork = None;
                 attempts[0] = None;
                 attempts[1] = None;
                 drop(guard);
@@ -261,8 +275,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         };
         let nb = &mut self.ctx.nb;
         nb.wrap_count = states[winner.0].wrap_count;
-        let spent = if winner.0 == 1 { head_start } else { 0 };
-        RACE_CREDIT.set((RACE_CREDIT.get() + used_by[winner.0] / 4).saturating_sub(spent));
+        nb.race_shared = false;
+        nb.fork = None;
         nb.in_conv = 0;
         nb.race_fuel = u64::MAX;
         nb.conv_mode = ConvMode::Args;
@@ -285,6 +299,34 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let tc = unsafe { &mut *(this as *mut Self) };
         tc.ctx.nb.race_yield = yielder as *const RaceYielder;
         tc.nb_unify(depth, x, y)
+    }
+
+    /// The body of an attempt that starts where the shared attempt forked:
+    /// its frames are already in place, and the pair is the one to compare.
+    unsafe fn nb_conv_resume(this: usize, yielder: *const (), depth: u32, x: ValId, y: ValId) -> bool {
+        let tc = unsafe { &mut *(this as *mut Self) };
+        tc.ctx.nb.race_yield = yielder as *const RaceYielder;
+        tc.nb_unify_run(Resume::Compare(depth, x, y), 0)
+    }
+
+    /// The shared attempt meets a pair where the strategies differ, with its
+    /// frame on top of the frames. If the pair belongs to the top-level
+    /// conversion, `ConvMode::Unfold` starts from a copy of the frames below
+    /// it; otherwise it starts from the beginning.
+    fn nb_fork(&mut self, depth: u32, x: ValId, y: ValId) {
+        let nb = &mut self.ctx.nb;
+        nb.race_shared = false;
+        nb.fork = None;
+        if nb.in_conv == 1 {
+            let below = nb.unify_stack.len() - 1;
+            self.nb_tick_n(below as u64);
+            let nb = &mut self.ctx.nb;
+            nb.fork = Some((depth, x, y, nb.unify_stack[..below].to_vec()));
+        }
+        let yielder = self.ctx.nb.race_yield;
+        // SAFETY: `race_yield` is the yielder of the running attempt.
+        unsafe { (*yielder).suspend(Turn::Fork) };
+        self.ctx.nb.race_yield = yielder;
     }
 
     /// Give up the running conversion: the declaration crossed `FUSE_GATE`.
@@ -529,6 +571,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
                 if heads_match {
                     if self.ctx.nb.conv_mode == ConvMode::Args {
+                        if self.ctx.nb.race_shared {
+                            self.nb_fork(depth, x, y);
+                        }
                         return match self.nb_unify_spine(depth, sx, sy, Alt::Unfold) {
                             Step::Done(false) => self.nb_unify_unfold_same(depth, x, y),
                             s => s,

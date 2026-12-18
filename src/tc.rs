@@ -12,6 +12,8 @@ use std::error::Error;
 /// round, and the most steps of any turn; see `nb_conv`.
 pub(crate) const RACE_SLICE_FIRST: u64 = 8;
 pub(crate) const RACE_SLICE: u64 = 1024;
+/// How many times the steps of a turn of `Unfold` a turn of `Args` takes.
+pub(crate) const RACE_ARGS_SHARE: u64 = 5;
 
 /// The stack of an attempt at a top-level conversion. Only the pages it
 /// touches are committed.
