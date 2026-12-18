@@ -13,7 +13,13 @@ use std::error::Error;
 pub(crate) const RACE_SLICE_FIRST: u64 = 8;
 pub(crate) const RACE_SLICE: u64 = 1024;
 /// How many times the steps of a turn of `Unfold` a turn of `Args` takes.
-pub(crate) const RACE_ARGS_SHARE: u64 = 5;
+pub(crate) const RACE_ARGS_SHARE: u64 = 7;
+/// A turn of `Mixed` takes this fraction of the steps of a turn of `Unfold`.
+pub(crate) const RACE_MIXED_DIV: u64 = 4;
+/// The steps of a turn of one thread of `Mixed`, and the steps a thread
+/// pays to start two others.
+pub(crate) const MIXED_SLICE: u64 = 64;
+pub(crate) const MIXED_SPAWN: u64 = 16;
 
 /// The stack of an attempt at a top-level conversion. Only the pages it
 /// touches are committed.

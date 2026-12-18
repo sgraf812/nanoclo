@@ -13,7 +13,10 @@
 
 use crate::util::{ExprPtr, FxHashMap};
 use crate::nbe::{ConvMode, Resume, UnifyFrame};
-use crate::tc::{RACE_ARGS_SHARE, RACE_SLICE, RACE_SLICE_FIRST, RACE_STACK};
+use crate::tc::{
+    MIXED_SLICE, MIXED_SPAWN, RACE_ARGS_SHARE, RACE_MIXED_DIV, RACE_SLICE, RACE_SLICE_FIRST,
+    RACE_STACK,
+};
 use corosensei::stack::DefaultStack;
 use corosensei::{Coroutine, CoroutineResult, Yielder};
 use crate::env::{Declar, ReducibilityHint};
@@ -86,18 +89,52 @@ pub(crate) enum Turn {
     GiveUp,
     /// The shared attempt met a pair where the strategies differ.
     Fork,
+    /// A thread of `ConvMode::Mixed` met such a pair, in `Vals::choice`.
+    Choice,
 }
 
 pub(crate) type RaceYielder = Yielder<Job, Turn>;
 type RaceAttempt = Coroutine<Job, Turn, (), DefaultStack>;
 
-type RaceAttempts = std::cell::RefCell<([Option<RaceAttempt>; 2], Vec<DefaultStack>)>;
+type RaceAttempts = std::cell::RefCell<([Option<RaceAttempt>; 3], Vec<DefaultStack>)>;
+
+/// The threads of `ConvMode::Mixed` by node, the threads waiting for a job,
+/// and the stacks of threads abandoned in the middle of a job.
+type MixedThreads =
+    std::cell::RefCell<(Vec<Option<RaceAttempt>>, Vec<RaceAttempt>, Vec<DefaultStack>)>;
 
 thread_local! {
-    /// The two attempts, each waiting for its next job, and the stacks of
+    /// The three attempts, each waiting for its next job, and the stacks of
     /// attempts abandoned in the middle of a job.
     static RACE_ATTEMPTS: RaceAttempts =
-        std::cell::RefCell::new(([None, None], Vec::new()));
+        std::cell::RefCell::new(([None, None, None], Vec::new()));
+    static MIXED_THREADS: MixedThreads =
+        std::cell::RefCell::new((Vec::new(), Vec::new(), Vec::new()));
+}
+
+/// Abandon every thread of `ConvMode::Mixed` still in the middle of a job.
+fn mixed_discard_all() {
+    MIXED_THREADS.with(|m| {
+        let (slots, _, stacks) = &mut *m.borrow_mut();
+        for mut co in slots.drain(..).flatten() {
+            // SAFETY: as for a losing attempt in `nb_conv`.
+            unsafe { co.force_reset() };
+            stacks.push(co.into_stack());
+        }
+    });
+}
+
+/// A thread of `ConvMode::Mixed`: the pair it answers for its parent, as
+/// `(parent, whether it compares arguments)`, the two threads it waits for,
+/// and its state while another thread runs.
+struct MixedNode<'t> {
+    parent: Option<(usize, bool)>,
+    wait: Option<(usize, usize)>,
+    args_failed: bool,
+    toggle: bool,
+    resume: Option<bool>,
+    state: Attempt<'t>,
+    job: Job,
 }
 
 fn race_attempt(stacks: &mut Vec<DefaultStack>) -> RaceAttempt {
@@ -144,17 +181,19 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
 
     /// A top-level conversion alternates an attempt that compares the
     /// arguments of two applications of one constant before unfolding it
-    /// (`ConvMode::Args`) with one that unfolds at once (`ConvMode::Unfold`),
+    /// (`ConvMode::Args`), one that unfolds at once (`ConvMode::Unfold`) and
+    /// one that races the two choices at every such pair (`ConvMode::Mixed`),
     /// and returns the answer of the first to finish. Each attempt runs on a
     /// stack of its own and suspends after every turn. `Args` runs alone
-    /// until it meets the first pair where the two differ (`nb_fork`), and
-    /// `Unfold` starts there. A turn of `Unfold`
-    /// takes `RACE_SLICE_FIRST` steps in the first round, doubling each round
-    /// up to `RACE_SLICE`, and a turn of `Args` takes `RACE_ARGS_SHARE` times
-    /// as many. A conversion that `Args` answers in `W` steps then takes at
-    /// most `W + W / RACE_ARGS_SHARE` steps, and one that `Unfold` answers in
-    /// `W` steps at most `(RACE_ARGS_SHARE + 1) · W`, plus a slice in either
-    /// case. The first answer wins, an attempt that gives up leaves the race,
+    /// until it meets the first pair where the strategies differ
+    /// (`nb_fork`), and the other two start there. A turn of `Mixed` takes
+    /// `1 / RACE_MIXED_DIV` of the steps of a turn of `Unfold`. A turn of
+    /// `Unfold` takes `RACE_SLICE_FIRST` steps in the first round, doubling
+    /// each round up to `RACE_SLICE`, and a turn of `Args` takes
+    /// `RACE_ARGS_SHARE` times as many. With `R = RACE_ARGS_SHARE` and
+    /// `D = RACE_MIXED_DIV`, a conversion that `Args`, `Unfold` or `Mixed`
+    /// answers in `W` steps then takes at most `(1 + 1/R + 1/(R·D)) · W`,
+    /// `(R + 1 + 1/D) · W` or `(R·D + D + 1) · W` steps, plus a slice. The first answer wins, an attempt that gives up leaves the race,
     /// and the conversion gives up when every attempt does.
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         if self.ctx.nb.in_conv > 0 {
@@ -175,9 +214,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         // SAFETY: a thread-local lives as long as its thread.
         let mut guard = unsafe { &*cell }.borrow_mut();
         let (attempts, stacks) = &mut *guard;
-        let modes = [ConvMode::Args, ConvMode::Unfold];
+        let modes = [ConvMode::Args, ConvMode::Unfold, ConvMode::Mixed];
         let ctx = &self.ctx;
-        let mut states = [0, 1].map(|_| Attempt {
+        let mut states = [0, 1, 2].map(|_| Attempt {
             unify_stack: Vec::new(),
             in_conv: 1,
             wrap_count: ctx.nb.wrap_count,
@@ -187,22 +226,26 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             abstr_cache: Default::default(),
             abstr_cache_levels: Default::default(),
         });
-        let mut jobs = [job, job];
-        let mut active = [true, false];
+        let mut jobs = [job, job, (job.0, Self::nb_conv_mixed, depth, x, y)];
+        let mut active = [true, false, false];
         self.ctx.nb.race_shared = true;
-        let mut started = [false; 2];
-        let mut gave_up = [false; 2];
-        let mut used_by = [0u64; 2];
+        let mut started = [false; 3];
+        let mut gave_up = [false; 3];
+        let mut used_by = [0u64; 3];
         let mut slice = RACE_SLICE_FIRST;
         let winner = 'race: loop {
-            for k in 0..2 {
+            for k in 0..3 {
                 if gave_up[k] || !active[k] {
                     continue;
                 }
                 let co = attempts[k].get_or_insert_with(|| race_attempt(stacks));
                 let nb = &mut self.ctx.nb;
                 nb.conv_mode = modes[k];
-                let fuel = if k == 0 { slice * RACE_ARGS_SHARE } else { slice };
+                let fuel = match k {
+                    0 => slice * RACE_ARGS_SHARE,
+                    1 => slice,
+                    _ => (slice / RACE_MIXED_DIV).max(1),
+                };
                 nb.race_fuel = fuel;
                 self.swap_attempt(&mut states[k]);
                 started[k] = true;
@@ -223,11 +266,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         nb.unify_stack.clear();
                         nb.race_shared = false;
                         nb.fork = None;
-                        for k in 0..2 {
+                        for k in 0..3 {
                             if started[k] {
                                 attempts[k] = None;
                             }
                         }
+                        mixed_discard_all();
                         drop(guard);
                         std::panic::resume_unwind(payload);
                     }
@@ -243,22 +287,27 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                     CoroutineResult::Yield(Turn::GiveUp) => {
                         gave_up[k] = true;
                         nb.race_shared = false;
-                        active[1] = true;
+                        active = [true; 3];
                     }
                     CoroutineResult::Yield(Turn::Fork) => {
-                        active[1] = true;
+                        active = [true; 3];
                         if let Some((d, fx, fy, below)) = nb.fork.take() {
+                            states[2].unify_stack = below.clone();
                             states[1].unify_stack = below;
                             states[1].wrap_count = states[0].wrap_count;
+                            states[2].wrap_count = states[0].wrap_count;
                             jobs[1] = (job.0, Self::nb_conv_resume, d, fx, fy);
+                            jobs[2] = (job.0, Self::nb_conv_mixed, d, fx, fy);
                         }
                     }
-                    CoroutineResult::Return(()) => unreachable!(),
+                    CoroutineResult::Yield(Turn::Choice) | CoroutineResult::Return(()) => {
+                        unreachable!()
+                    }
                 }
             }
             // Every attempt gave up, so the conversion does: the declaration
             // is checked again with fusion.
-            if gave_up == [true, true] {
+            if (0..3).all(|k| gave_up[k] || !active[k]) {
                 let nb = &mut self.ctx.nb;
                 nb.race_fuel = u64::MAX;
                 nb.in_conv = 0;
@@ -266,8 +315,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 nb.unify_stack.clear();
                 nb.race_shared = false;
                 nb.fork = None;
-                attempts[0] = None;
-                attempts[1] = None;
+                *attempts = [None, None, None];
+                mixed_discard_all();
                 drop(guard);
                 std::panic::panic_any(crate::fuse::FuseRetry);
             }
@@ -281,8 +330,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         nb.race_fuel = u64::MAX;
         nb.conv_mode = ConvMode::Args;
         nb.unify_stack.clear();
-        let loser = 1 - winner.0;
-        if started[loser] {
+        for loser in (0..3).filter(|&k| k != winner.0 && started[k]) {
             if let Some(mut co) = attempts[loser].take() {
                 // SAFETY: no frame of an attempt owns state that its `Drop`
                 // must restore. Discarding the stack leaks the buffers its
@@ -291,6 +339,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 stacks.push(co.into_stack());
             }
         }
+        mixed_discard_all();
         winner.1
     }
 
@@ -307,6 +356,206 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let tc = unsafe { &mut *(this as *mut Self) };
         tc.ctx.nb.race_yield = yielder as *const RaceYielder;
         tc.nb_unify_run(Resume::Compare(depth, x, y), 0)
+    }
+
+    /// The body of `ConvMode::Mixed`: a tree of threads, scheduled from the
+    /// root. A thread that meets two applications of one constant waits
+    /// while two new threads answer for the pair, one comparing the
+    /// arguments and one unfolding; each gets half of the turns that reach
+    /// the waiting thread. Yes from either answers the pair, as does no from
+    /// the unfolding thread, and the other thread is abandoned.
+    unsafe fn nb_conv_mixed(this: usize, yielder: *const (), depth: u32, x: ValId, y: ValId) -> bool {
+        let tc = unsafe { &mut *(this as *mut Self) };
+        let outer = yielder as *const RaceYielder;
+        tc.ctx.nb.race_yield = outer;
+        tc.nb_mixed_schedule(this, outer, depth, x, y)
+    }
+
+    fn nb_mixed_schedule(
+        &mut self,
+        this: usize,
+        outer: *const RaceYielder,
+        depth: u32,
+        x: ValId,
+        y: ValId,
+    ) -> bool {
+        let ctx = &mut *self.ctx;
+        let root = Attempt {
+            unify_stack: std::mem::take(&mut ctx.nb.unify_stack),
+            in_conv: ctx.nb.in_conv,
+            wrap_count: ctx.nb.wrap_count,
+            dbj_level_counter: ctx.dbj_level_counter,
+            eager_mode: ctx.eager_mode,
+            inst_cache: Default::default(),
+            abstr_cache: Default::default(),
+            abstr_cache_levels: Default::default(),
+        };
+        let mut nodes = vec![MixedNode {
+            parent: None,
+            wait: None,
+            args_failed: false,
+            toggle: false,
+            resume: None,
+            state: root,
+            job: (this, Self::nb_conv_resume, depth, x, y),
+        }];
+        let mut outer_fuel = self.ctx.nb.race_fuel;
+        loop {
+            if outer_fuel == 0 {
+                self.ctx.nb.race_fuel = 0;
+                // SAFETY: `outer` is the yielder of this attempt.
+                unsafe { (*outer).suspend(Turn::Slice) };
+                self.ctx.nb.race_yield = outer;
+                outer_fuel = self.ctx.nb.race_fuel;
+                continue;
+            }
+            let mut id = 0;
+            while let Some((a, u)) = nodes[id].wait {
+                let n = &mut nodes[id];
+                id = if n.args_failed {
+                    u
+                } else {
+                    n.toggle = !n.toggle;
+                    if n.toggle { a } else { u }
+                };
+            }
+            let mut co = MIXED_THREADS.with(|m| {
+                let (slots, idle, stacks) = &mut *m.borrow_mut();
+                if slots.len() <= id {
+                    slots.resize_with(id + 1, || None);
+                }
+                slots[id].take().or_else(|| idle.pop()).unwrap_or_else(|| race_attempt(stacks))
+            });
+            let fuel = outer_fuel.min(MIXED_SLICE);
+            let nb = &mut self.ctx.nb;
+            nb.race_fuel = fuel;
+            nb.conv_mode = ConvMode::Mixed;
+            nb.join_answer = nodes[id].resume.take();
+            self.swap_attempt(&mut nodes[id].state);
+            let res = co.resume(nodes[id].job);
+            self.swap_attempt(&mut nodes[id].state);
+            let nb = &mut self.ctx.nb;
+            nb.race_yield = outer;
+            outer_fuel -= fuel - nb.race_fuel;
+            let finished = matches!(res, CoroutineResult::Yield(Turn::Answer(_)));
+            MIXED_THREADS.with(|m| {
+                let (slots, idle, _) = &mut *m.borrow_mut();
+                if finished { idle.push(co) } else { slots[id] = Some(co) }
+            });
+            match res {
+                CoroutineResult::Yield(Turn::Slice) => {}
+                CoroutineResult::Yield(Turn::Choice) => {
+                    let (d, cx, cy) = nb.choice.take().expect("a choice names its pair");
+                    let s = &nodes[id].state;
+                    let child = |parent, job| MixedNode {
+                        parent: Some(parent),
+                        wait: None,
+                        args_failed: false,
+                        toggle: false,
+                        resume: None,
+                        state: Attempt {
+                            unify_stack: Vec::new(),
+                            in_conv: 1,
+                            wrap_count: s.wrap_count,
+                            dbj_level_counter: s.dbj_level_counter,
+                            eager_mode: s.eager_mode,
+                            inst_cache: Default::default(),
+                            abstr_cache: Default::default(),
+                            abstr_cache_levels: Default::default(),
+                        },
+                        job,
+                    };
+                    let a = child((id, true), (this, Self::nb_mixed_args as _, d, cx, cy));
+                    let u = child((id, false), (this, Self::nb_mixed_unfold as _, d, cx, cy));
+                    let n = nodes.len();
+                    nodes.push(a);
+                    nodes.push(u);
+                    nodes[id].wait = Some((n, n + 1));
+                }
+                CoroutineResult::Yield(Turn::Answer(r)) => match nodes[id].parent {
+                    None => {
+                        self.ctx.nb.wrap_count = nodes[0].state.wrap_count;
+                        return r;
+                    }
+                    Some((p, true)) if !r => nodes[p].args_failed = true,
+                    Some((p, _)) => {
+                        let (a, u) = nodes[p].wait.take().expect("a parent waits");
+                        Self::nb_mixed_abandon(&mut nodes, a);
+                        Self::nb_mixed_abandon(&mut nodes, u);
+                        nodes[p].args_failed = false;
+                        nodes[p].resume = Some(r);
+                    }
+                },
+                CoroutineResult::Yield(Turn::GiveUp) => {
+                    self.ctx.nb.race_fuel = outer_fuel;
+                    // SAFETY: `outer` is the yielder of this attempt.
+                    unsafe { (*outer).suspend(Turn::GiveUp) };
+                    unreachable!("an attempt that gave up is never resumed");
+                }
+                CoroutineResult::Yield(Turn::Fork) | CoroutineResult::Return(()) => {
+                    unreachable!()
+                }
+            }
+        }
+    }
+
+    /// Abandon thread `id` and every thread it waits for.
+    fn nb_mixed_abandon(nodes: &mut [MixedNode<'t>], id: usize) {
+        if let Some((a, u)) = nodes[id].wait.take() {
+            Self::nb_mixed_abandon(nodes, a);
+            Self::nb_mixed_abandon(nodes, u);
+        }
+        MIXED_THREADS.with(|m| {
+            let (slots, _, stacks) = &mut *m.borrow_mut();
+            if let Some(mut co) = slots.get_mut(id).and_then(Option::take) {
+                // SAFETY: as for a losing attempt in `nb_conv`.
+                unsafe { co.force_reset() };
+                stacks.push(co.into_stack());
+            }
+        });
+    }
+
+    /// A thread of `ConvMode::Mixed` that compares the arguments of a pair
+    /// of applications of one constant.
+    unsafe fn nb_mixed_args(this: usize, yielder: *const (), depth: u32, x: ValId, y: ValId) -> bool {
+        let tc = unsafe { &mut *(this as *mut Self) };
+        tc.ctx.nb.race_yield = yielder as *const RaceYielder;
+        let spine = |v: Value<'_>| match v {
+            Value::Unfold { spine, .. } => spine,
+            _ => unreachable!("a choice is a pair of unfoldable applications"),
+        };
+        let (sx, sy) = (spine(tc.ctx.nb.get(x)), spine(tc.ctx.nb.get(y)));
+        let step = tc.nb_unify_spine(depth, sx, sy, Alt::None);
+        tc.nb_mixed_drive(step)
+    }
+
+    /// A thread of `ConvMode::Mixed` that unfolds both sides of such a pair.
+    unsafe fn nb_mixed_unfold(this: usize, yielder: *const (), depth: u32, x: ValId, y: ValId) -> bool {
+        let tc = unsafe { &mut *(this as *mut Self) };
+        tc.ctx.nb.race_yield = yielder as *const RaceYielder;
+        let step = tc.nb_unify_unfold_same(depth, x, y);
+        tc.nb_mixed_drive(step)
+    }
+
+    fn nb_mixed_drive(&mut self, step: Step) -> bool {
+        match step {
+            Step::Done(r) => r,
+            Step::Tail { depth, x, y, .. } => self.nb_unify_run(Resume::Compare(depth, x, y), 0),
+        }
+    }
+
+    /// A thread of `ConvMode::Mixed` meets a pair where the strategies
+    /// differ: it waits for the answer of the two threads its scheduler
+    /// starts for the pair.
+    #[inline(never)]
+    fn nb_choice(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
+        self.nb_tick_n(MIXED_SPAWN);
+        self.ctx.nb.choice = Some((depth, x, y));
+        let yielder = self.ctx.nb.race_yield;
+        // SAFETY: `race_yield` is the yielder of the running thread.
+        unsafe { (*yielder).suspend(Turn::Choice) };
+        self.ctx.nb.race_yield = yielder;
+        self.ctx.nb.join_answer.take().expect("the scheduler answers a choice")
     }
 
     /// The shared attempt meets a pair where the strategies differ, with its
@@ -570,6 +819,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             ) => {
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
                 if heads_match {
+                    if self.ctx.nb.conv_mode == ConvMode::Mixed {
+                        return Step::Done(self.nb_choice(depth, x, y));
+                    }
                     if self.ctx.nb.conv_mode == ConvMode::Args {
                         if self.ctx.nb.race_shared {
                             self.nb_fork(depth, x, y);

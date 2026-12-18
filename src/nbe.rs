@@ -130,6 +130,9 @@ pub(crate) enum ConvMode {
     Unfold,
     /// Compare the arguments, then unfold.
     Args,
+    /// Race comparing the arguments against unfolding at every pair of
+    /// applications of one constant; see `nb_conv_mixed`.
+    Mixed,
 }
 
 pub(crate) struct SpineNode<'t> {
@@ -205,6 +208,10 @@ pub(crate) struct Vals<'t> {
     /// Where `ConvMode::Unfold` starts after the shared attempt meets such a
     /// pair: the pair and the frames below it, or `None` to start over.
     pub(crate) fork: Option<(u32, ValId, ValId, Vec<UnifyFrame>)>,
+    /// The pair a thread of `ConvMode::Mixed` hands to its scheduler, and
+    /// the answer the scheduler hands back.
+    pub(crate) choice: Option<(u32, ValId, ValId)>,
+    pub(crate) join_answer: Option<bool>,
     /// The frames of the running comparisons.
     pub(crate) unify_stack: Vec<UnifyFrame>,
     /// The yielder of the running attempt at a top-level conversion, or null
@@ -270,6 +277,8 @@ impl<'t> Vals<'t> {
             race_fuel: u64::MAX,
             race_shared: false,
             fork: None,
+            choice: None,
+            join_answer: None,
             unify_stack: Vec::new(),
             race_yield: std::ptr::null(),
             in_conv: 0,
