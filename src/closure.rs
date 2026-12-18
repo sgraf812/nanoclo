@@ -65,6 +65,12 @@ pub(crate) struct SClo<'t> {
 /// Injective packing of an environment-extension request into two words
 /// (pointer raw bits are 32-bit).
 #[inline]
+/// The steps of a walk of `n` links down an environment chain: one for
+/// every eight links, as a link costs a fraction of an allocation.
+fn walk_steps(n: u64) -> u64 {
+    n.div_ceil(8)
+}
+
 fn pack_entry_key(env: EnvId, entry: Entry) -> (u64, u64) {
     match entry {
         Entry::Val(e, venv) => ((env as u64) << 32 | e.get_hash(), (venv as u64) << 1 | 1),
@@ -650,6 +656,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if let Some(v) = self.ctx.rp.view_cache.get(&(m, env)) {
             return Some(v);
         }
+        self.ctx.nb.tick(walk_steps(u64::from(64 - m.leading_zeros())));
         let mut picked: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
         let mut cur = env;
         let mut rest = m;
@@ -675,6 +682,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         let words = &self.ctx.rp.wide_uses[id as usize];
         let top = words.len() * 64 - 1 - words.last().unwrap().leading_zeros() as usize;
+        self.ctx.nb.tick(walk_steps(top as u64 + 1));
         let mut picked: smallvec::SmallVec<[(u64, u64); 8]> = smallvec::SmallVec::new();
         let mut cur = env;
         for d in 0..=top {
@@ -748,6 +756,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         if let Some(&p) = self.ctx.rp.proj_cache.get(&(mask, env)) {
             return p;
         }
+        self.ctx.nb.tick(walk_steps(u64::from(64 - mask.leading_zeros())));
         // Every index in the mask is below 64, so the entries it names sit
         // within the first 64 links: one walk collects them all.
         let mut picked: [Option<Entry<'t>>; 64] = [None; 64];
@@ -786,6 +795,8 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         }
         let words = &self.ctx.rp.wide_uses[id as usize];
         let top = words.len() * 64 - 1 - words.last().unwrap().leading_zeros() as usize;
+        self.ctx.nb.tick(walk_steps(top as u64 + 1));
+        let words = &self.ctx.rp.wide_uses[id as usize];
         let mut picked: Vec<Entry<'t>> = Vec::with_capacity(
             words.iter().map(|w| w.count_ones() as usize).sum(),
         );

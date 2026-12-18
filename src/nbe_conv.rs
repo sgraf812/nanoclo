@@ -407,6 +407,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             state: root,
             job: (this, Self::nb_conv_resume, depth, x, y),
         }];
+        let mut wraps = nodes[0].state.wrap_count;
         let mut outer_fuel = self.ctx.nb.race_fuel;
         loop {
             if outer_fuel == 0 {
@@ -452,9 +453,12 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             nb.race_fuel = fuel;
             nb.conv_mode = ConvMode::Mixed;
             nb.join_answer = nodes[id].resume.take();
+            // The threads share one count of unfolded recursion wrappers.
+            nodes[id].state.wrap_count = wraps;
             self.swap_attempt(&mut nodes[id].state);
             let res = co.resume(nodes[id].job);
             self.swap_attempt(&mut nodes[id].state);
+            wraps = nodes[id].state.wrap_count;
             let nb = &mut self.ctx.nb;
             nb.race_yield = outer;
             outer_fuel -= fuel - nb.race_fuel;
@@ -477,7 +481,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         state: Attempt {
                             unify_stack: Vec::new(),
                             in_conv: 1,
-                            wrap_count: s.wrap_count,
+                            wrap_count: 0,
                             dbj_level_counter: s.dbj_level_counter,
                             eager_mode: s.eager_mode,
                             inst_cache: Default::default(),
@@ -496,7 +500,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
                 CoroutineResult::Yield(Turn::Answer(r)) => match nodes[id].parent {
                     None => {
-                        self.ctx.nb.wrap_count = nodes[0].state.wrap_count;
+                        self.ctx.nb.wrap_count = wraps;
                         return r;
                     }
                     Some((p, true)) if !r => nodes[p].args_failed = true,
