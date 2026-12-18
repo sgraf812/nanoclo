@@ -240,7 +240,10 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let loser = 1 - winner.0;
         if started[loser] {
             if let Some(mut co) = attempts[loser].take() {
-                co.force_unwind();
+                // SAFETY: no frame of an attempt owns state that its `Drop`
+                // must restore. Discarding the stack leaks the buffers its
+                // frames hold, which their charged steps bound.
+                unsafe { co.force_reset() };
                 stacks.push(co.into_stack());
             }
         }
