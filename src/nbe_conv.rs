@@ -11,7 +11,7 @@
 //! `unify_stack`, so a chain of comparisons that each leave one pair to
 //! decide runs in a loop.
 
-use crate::util::{ExprPtr, FxHashMap};
+use crate::util::{ExprPtr, FxHashMap, LevelsPtr};
 use crate::nbe::{ConvMode, Resume, UnifyFrame};
 use crate::tc::{
     MIXED_SLICE, MIXED_SPAWN, RACE_ARGS_SHARE, RACE_MIXED_DIV, RACE_SLICE, RACE_SLICE_FIRST,
@@ -156,7 +156,7 @@ fn race_attempt(stacks: &mut Vec<DefaultStack>) -> Option<RaceAttempt> {
 /// The per-attempt state that `nb_conv` swaps in when it resumes an attempt.
 /// The state of the checker that belongs to one attempt: the comparisons
 /// it runs, the binders it opened and the caches of one call of
-/// instantiation or abstraction. A turn swaps it in and out, so an attempt
+/// instantiation, abstraction or level substitution. A turn swaps it in and out, so an attempt
 /// that suspends inside such a call finds its own state when it resumes.
 struct Attempt<'t> {
     unify_stack: Vec<UnifyFrame>,
@@ -167,6 +167,7 @@ struct Attempt<'t> {
     inst_cache: FxHashMap<(ExprPtr<'t>, u16), ExprPtr<'t>>,
     abstr_cache: FxHashMap<(ExprPtr<'t>, u16), ExprPtr<'t>>,
     abstr_cache_levels: FxHashMap<(ExprPtr<'t>, u32, u32), ExprPtr<'t>>,
+    subst_cache: FxHashMap<(ExprPtr<'t>, LevelsPtr<'t>, LevelsPtr<'t>), ExprPtr<'t>>,
 }
 
 impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
@@ -181,6 +182,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         swap(&mut ctx.expr_cache.inst_cache, &mut a.inst_cache);
         swap(&mut ctx.expr_cache.abstr_cache, &mut a.abstr_cache);
         swap(&mut ctx.expr_cache.abstr_cache_levels, &mut a.abstr_cache_levels);
+        swap(&mut ctx.expr_cache.subst_cache, &mut a.subst_cache);
     }
 
     /// A top-level conversion alternates an attempt that compares the
@@ -229,6 +231,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             inst_cache: Default::default(),
             abstr_cache: Default::default(),
             abstr_cache_levels: Default::default(),
+            subst_cache: Default::default(),
         });
         let mut jobs = [job, job, (job.0, Self::nb_conv_mixed, depth, x, y)];
         let mut active = [true, false, false];
@@ -393,6 +396,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             inst_cache: Default::default(),
             abstr_cache: Default::default(),
             abstr_cache_levels: Default::default(),
+            subst_cache: Default::default(),
         };
         let mut nodes = vec![MixedNode {
             parent: None,
@@ -479,6 +483,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                             inst_cache: Default::default(),
                             abstr_cache: Default::default(),
                             abstr_cache_levels: Default::default(),
+                            subst_cache: Default::default(),
                         },
                         job,
                     };
