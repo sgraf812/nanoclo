@@ -162,6 +162,7 @@ fn race_attempt(stacks: &mut Vec<DefaultStack>) -> Option<RaceAttempt> {
 struct Attempt<'t> {
     unify_stack: Vec<UnifyFrame>,
     in_conv: u32,
+    conv_nested: u32,
     wrap_count: u64,
     dbj_level_counter: u32,
     eager_mode: bool,
@@ -177,6 +178,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let ctx = &mut *self.ctx;
         swap(&mut ctx.nb.unify_stack, &mut a.unify_stack);
         swap(&mut ctx.nb.in_conv, &mut a.in_conv);
+        swap(&mut ctx.nb.conv_nested, &mut a.conv_nested);
         swap(&mut ctx.nb.wrap_count, &mut a.wrap_count);
         swap(&mut ctx.dbj_level_counter, &mut a.dbj_level_counter);
         swap(&mut ctx.eager_mode, &mut a.eager_mode);
@@ -205,7 +207,9 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
     pub(crate) fn nb_conv(&mut self, depth: u32, x: ValId, y: ValId) -> bool {
         if self.ctx.nb.in_conv > 0 {
             self.ctx.nb.in_conv += 1;
+            self.ctx.nb.conv_nested += 1;
             let r = self.nb_unify(depth, x, y);
+            self.ctx.nb.conv_nested -= 1;
             self.ctx.nb.in_conv -= 1;
             return r;
         }
@@ -226,6 +230,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let mut states = [0, 1, 2].map(|_| Attempt {
             unify_stack: Vec::new(),
             in_conv: 1,
+            conv_nested: 0,
             wrap_count: ctx.nb.wrap_count,
             dbj_level_counter: ctx.dbj_level_counter,
             eager_mode: ctx.eager_mode,
@@ -270,6 +275,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         nb.race_yield = std::ptr::null();
                         nb.race_fuel = u64::MAX;
                         nb.in_conv = 0;
+                        nb.conv_nested = 0;
                         nb.conv_mode = ConvMode::Args;
                         nb.unify_stack.clear();
                         nb.race_shared = false;
@@ -322,6 +328,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 let nb = &mut self.ctx.nb;
                 nb.race_fuel = u64::MAX;
                 nb.in_conv = 0;
+                nb.conv_nested = 0;
                 nb.conv_mode = ConvMode::Args;
                 nb.unify_stack.clear();
                 nb.race_shared = false;
@@ -338,6 +345,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         nb.race_shared = false;
         nb.fork = None;
         nb.in_conv = 0;
+        nb.conv_nested = 0;
         nb.race_fuel = u64::MAX;
         nb.conv_mode = ConvMode::Args;
         nb.unify_stack.clear();
@@ -394,6 +402,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         let root = Attempt {
             unify_stack: std::mem::take(&mut ctx.nb.unify_stack),
             in_conv: ctx.nb.in_conv,
+            conv_nested: ctx.nb.conv_nested,
             wrap_count: ctx.nb.wrap_count,
             dbj_level_counter: ctx.dbj_level_counter,
             eager_mode: ctx.eager_mode,
@@ -487,6 +496,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                         state: Attempt {
                             unify_stack: Vec::new(),
                             in_conv: 1,
+                            conv_nested: 0,
                             wrap_count: 0,
                             dbj_level_counter: s.dbj_level_counter,
                             eager_mode: s.eager_mode,
@@ -756,13 +766,24 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
         Ok((Some(key), neg))
     }
 
+    /// The strategy of the running comparison: that of the attempt, except
+    /// that a conversion nested by reduction or inference in an attempt that
+    /// unfolds first compares the arguments first.
+    fn nb_mode(&self) -> ConvMode {
+        let nb = &self.ctx.nb;
+        match nb.conv_mode {
+            ConvMode::Unfold if nb.conv_nested > 0 => ConvMode::Args,
+            mode => mode,
+        }
+    }
+
     fn nb_conv_record(&mut self, key: Option<(ValId, ValId)>, neg: bool, r: bool) {
         let Some(key) = key else {
             return;
         };
         if r {
             self.ctx.nb.conv_pos.insert(key);
-        } else if neg && self.ctx.nb.conv_mode != ConvMode::Unfold {
+        } else if neg && self.nb_mode() != ConvMode::Unfold {
             self.ctx.nb.conv_neg.insert(key);
         }
     }
@@ -863,10 +884,11 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
             ) => {
                 let heads_match = nx == ny && self.ctx.eq_antisymm_many(lx, ly);
                 if heads_match {
-                    if self.ctx.nb.conv_mode == ConvMode::Mixed {
+                    let mode = self.nb_mode();
+                    if mode == ConvMode::Mixed {
                         return Step::Done(self.nb_choice(depth, x, y));
                     }
-                    if self.ctx.nb.conv_mode == ConvMode::Args {
+                    if mode == ConvMode::Args {
                         if self.ctx.nb.race_shared {
                             self.nb_fork(depth, x, y);
                         }

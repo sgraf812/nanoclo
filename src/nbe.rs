@@ -221,6 +221,11 @@ pub(crate) struct Vals<'t> {
     /// conversion, and one more for each conversion or comparison that a
     /// running comparison starts and waits for.
     pub(crate) in_conv: u32,
+    /// The conversions in progress that reduction or inference starts
+    /// inside a comparison, such as the K rule's comparison of types. They
+    /// compare the arguments first in every attempt, since their answers
+    /// feed memos that every attempt reads.
+    pub(crate) conv_nested: u32,
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
     pub(crate) fuse: bool,
@@ -285,6 +290,7 @@ impl<'t> Vals<'t> {
             unify_stack: Vec::new(),
             race_yield: std::ptr::null(),
             in_conv: 0,
+            conv_nested: 0,
             fuse: false,
             wrap_count: 0,
         }
