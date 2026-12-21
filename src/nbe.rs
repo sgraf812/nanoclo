@@ -229,6 +229,8 @@ pub(crate) struct Vals<'t> {
     /// Whether definitions unfold to their fused values (`fuse.rs`). Fixed
     /// for one attempt at a declaration.
     pub(crate) fuse: bool,
+    /// Whether an attempt without fusion gives up at `FUSE_GATE`.
+    pub(crate) gate: bool,
     /// Recursion wrapper unfoldings in this attempt, counted while `fuse` is
     /// off.
     pub(crate) wrap_count: u64,
@@ -292,6 +294,7 @@ impl<'t> Vals<'t> {
             in_conv: 0,
             conv_nested: 0,
             fuse: false,
+            gate: true,
             wrap_count: 0,
         }
     }

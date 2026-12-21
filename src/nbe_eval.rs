@@ -444,7 +444,7 @@ impl<'x, 't: 'x, 'p: 't> TypeChecker<'x, 't, 'p> {
                 }
             }
         }
-        if !self.ctx.nb.fuse && self.is_recursion_wrapper(name) {
+        if !self.ctx.nb.fuse && self.ctx.nb.gate && self.is_recursion_wrapper(name) {
             self.ctx.nb.wrap_count += 1;
             if self.ctx.nb.wrap_count > crate::fuse::FUSE_GATE {
                 self.nb_give_up();

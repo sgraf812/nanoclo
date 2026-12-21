@@ -81,7 +81,8 @@ impl<'p> ExportFile<'p> {
     /// from the same state a fresh context would.
     pub fn check_declar_in<'t>(&'t self, ctx: &mut TcCtx<'t, 'p>, d: &Declar<'p>) {
         // Without fusion first; a declaration that crosses `FUSE_GATE` is
-        // checked again from the start with fusion.
+        // checked again from the start with fusion, and one that fails with
+        // fusion a third time, without fusion and without the gate.
         crate::fuse::quiet_retry_panics();
         ctx.nb.fuse = false;
         let first = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -93,8 +94,17 @@ impl<'p> ExportFile<'p> {
             }
             crate::fuse::FUSE_RETRIES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             ctx.nb.fuse = true;
-            self.check_declar_attempt(ctx, d);
+            crate::fuse::QUIET.with(|q| q.set(true));
+            let fused = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                self.check_declar_attempt(ctx, d)
+            }));
+            crate::fuse::QUIET.with(|q| q.set(false));
             ctx.nb.fuse = false;
+            if fused.is_err() {
+                ctx.nb.gate = false;
+                self.check_declar_attempt(ctx, d);
+                ctx.nb.gate = true;
+            }
         }
     }
 

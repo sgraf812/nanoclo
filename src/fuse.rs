@@ -24,7 +24,13 @@
 //! folded matcher or instance applications, which fusion has inlined. So a
 //! declaration is first checked without fusion; one that unfolds more than
 //! `FUSE_GATE` recursion wrappers is checked again from the start with it.
-//! Each attempt sees one shape of every definition body.
+//! Fusion can turn such a comparison from yes into no: with
+//! `A.match_1 _ h := Acc.rec _ h`, the applications `A.match_1 0 hh` and
+//! `A.match_1 0 (Acc.intro x g)` are equal by proof irrelevance, while their
+//! fused forms `Acc.rec _ hh` and `0` are not. So a declaration that fails
+//! with fusion is checked a third time, without fusion and without the gate,
+//! and that check decides. Each attempt sees one shape of every definition
+//! body.
 
 use crate::env::{Declar, ReducibilityHint};
 use crate::expr::Expr::*;
@@ -56,6 +62,11 @@ pub(crate) struct FuseRetry;
 /// Declarations checked a second time with fusion.
 pub static FUSE_RETRIES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+thread_local! {
+    /// Whether this thread runs an attempt whose failure is checked again.
+    pub(crate) static QUIET: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 /// Keep the unwinding of an abandoned attempt out of the panic output.
 pub(crate) fn quiet_retry_panics() {
     static ONCE: std::sync::Once = std::sync::Once::new();
@@ -63,7 +74,7 @@ pub(crate) fn quiet_retry_panics() {
         let prev = std::panic::take_hook();
         std::panic::set_hook(Box::new(move |info| {
             let p = info.payload();
-            if !p.is::<FuseRetry>() {
+            if !p.is::<FuseRetry>() && !QUIET.with(|q| q.get()) {
                 prev(info)
             }
         }));
